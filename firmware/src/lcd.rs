@@ -1,0 +1,210 @@
+#![allow(dead_code)]
+
+//! LCD 驱动: 240x240 ST7789 系面板
+//! SPI3: PB3=SCK, PB5=MOSI; 控制脚: PB4=DC, PB6=RST, PD7=CS, PB7=背光
+//! 初始化序列移植自正点原子实验10 TFTLCD显示实验 (lcd.c)
+
+use embassy_stm32::gpio::{Level, Output, Speed};
+use embassy_stm32::mode::Blocking;
+use embassy_stm32::spi::mode::Master;
+use embassy_stm32::spi::Spi;
+use embassy_stm32::Peri;
+use embassy_time::{Duration, Timer};
+
+use crate::font::FONT_1608;
+
+#[inline(always)]
+fn lcd_delay() {
+    for _ in 0..16 {
+        cortex_m::asm::nop();
+    }
+}
+
+pub const LCD_WIDTH: u16 = 240;
+pub const LCD_HEIGHT: u16 = 240;
+
+// 16 位 RGB565 颜色
+pub const COLOR_WHITE: u16 = 0xFFFF;
+pub const COLOR_BLACK: u16 = 0x0000;
+pub const COLOR_BLUE: u16 = 0x001F;
+pub const COLOR_RED: u16 = 0xF800;
+pub const COLOR_GREEN: u16 = 0x07E0;
+pub const COLOR_YELLOW: u16 = 0xFFE0;
+pub const COLOR_CYAN: u16 = 0x07FF;
+pub const COLOR_MAGENTA: u16 = 0xF81F;
+
+pub struct Lcd {
+    spi: Spi<'static, Blocking, Master>,
+    dc: Output<'static>,
+    cs: Output<'static>,
+    rst: Output<'static>,
+    bl: Output<'static>,
+}
+
+impl Lcd {
+    pub fn new(
+        spi: Spi<'static, Blocking, Master>,
+        dc: Peri<'static, impl embassy_stm32::gpio::Pin>,
+        cs: Peri<'static, impl embassy_stm32::gpio::Pin>,
+        rst: Peri<'static, impl embassy_stm32::gpio::Pin>,
+        bl: Peri<'static, impl embassy_stm32::gpio::Pin>,
+    ) -> Self {
+        let rst = Output::new(rst, Level::Low, Speed::High);
+        let bl = Output::new(bl, Level::Low, Speed::High);
+        let dc = Output::new(dc, Level::High, Speed::VeryHigh);
+        let cs = Output::new(cs, Level::High, Speed::VeryHigh);
+        Self { spi, dc, cs, rst, bl }
+    }
+
+    /// ST7789 初始化序列 (移植自 C 例程)
+    pub async fn init(&mut self) {
+        // 硬件复位: RST 低 120ms 后拉高
+        self.rst.set_low();
+        self.cs.set_high();
+        Timer::after(Duration::from_millis(120)).await;
+        self.rst.set_high();
+        Timer::after(Duration::from_millis(120)).await;
+        // 官方例程整个初始化/刷新期间 CS 保持低电平; 本 SPI3 只挂 LCD, 直接拉低常驻
+        self.cs.set_low();
+        self.dc.set_high();
+        self.bl.set_high();
+
+        // Sleep Out 后必须等 120ms 电源稳定, 再发后续寄存器配置
+        self.write_cmd(0x11);
+        Timer::after(Duration::from_millis(120)).await;
+
+        let cmds: &[(u8, &[u8])] = &[
+            (0x36, &[0x00]),                        // Memory Data Access Control
+            (0x3A, &[0x65]),                        // RGB 5-6-5
+            (0xB2, &[0x0C, 0x0C, 0x00, 0x33, 0x33]), // Porch
+            (0xB7, &[0x72]),                        // Gate Control
+            (0xBB, &[0x3D]),                        // VCOM
+            (0xC0, &[0x2C]),                        // LCM Control
+            (0xC2, &[0x01]),                        // VDV/VRH enable
+            (0xC3, &[0x19]),                        // VRH
+            (0xC4, &[0x20]),                        // VDV
+            (0xC6, &[0x0F]),                        // Frame Rate 60MHz
+            (0xD0, &[0xA4, 0xA1]),                   // Power Control 1
+            (0xE0, &[                               // Positive Gamma
+                0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F,
+                0x23,
+            ][..]),
+            (0xE1, &[                               // Negative Gamma
+                0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20,
+                0x23,
+            ][..]),
+            (0x21, &[]), // Display Inversion On
+            (0x29, &[]), // Display On
+        ];
+        for (cmd, data) in cmds {
+            self.write_cmd(*cmd);
+            for &b in *data {
+                self.write_data(b);
+            }
+        }
+        Timer::after(Duration::from_millis(120)).await;
+        // 全屏清白
+        self.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_WHITE);
+    }
+
+    fn write_cmd(&mut self, cmd: u8) {
+        self.dc.set_low();
+        lcd_delay();
+        let _ = self.spi.blocking_write(&[cmd]);
+        lcd_delay();
+    }
+
+    fn write_data(&mut self, data: u8) {
+        self.dc.set_high();
+        lcd_delay();
+        let _ = self.spi.blocking_write(&[data]);
+        lcd_delay();
+    }
+
+    /// 设置GRAM窗口 (列地址 0x2A, 页地址 0x2B)
+    fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+        self.write_cmd(0x2A);
+        self.write_data((x0 >> 8) as u8);
+        self.write_data(x0 as u8);
+        self.write_data((x1 >> 8) as u8);
+        self.write_data(x1 as u8);
+        self.write_cmd(0x2B);
+        self.write_data((y0 >> 8) as u8);
+        self.write_data(y0 as u8);
+        self.write_data((y1 >> 8) as u8);
+        self.write_data(y1 as u8);
+    }
+
+    /// 写入像素数据块 (RGB565 大端), 期间保持 CS 低
+    fn write_pixels(&mut self, pixels: &[u16]) {
+        self.dc.set_high();
+        lcd_delay();
+        let mut bytes = [0u8; 512];
+        let mut idx = 0;
+        for &p in pixels {
+            if idx + 2 > bytes.len() {
+                let _ = self.spi.blocking_write(&bytes[..idx]);
+                idx = 0;
+            }
+            bytes[idx] = (p >> 8) as u8;
+            bytes[idx + 1] = p as u8;
+            idx += 2;
+        }
+        if idx > 0 {
+            let _ = self.spi.blocking_write(&bytes[..idx]);
+        }
+        lcd_delay();
+    }
+
+    /// 填充矩形 (分块写入, 避免大缓冲区)
+    pub fn fill_rect(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+        self.set_window(x0, y0, x1, y1);
+        self.write_cmd(0x2C); // GRAM 写入
+        let w = x1 - x0 + 1;
+        let h = y1 - y0 + 1;
+        let total = (w as usize) * (h as usize);
+        let mut chunk = [0u16; 256];
+        let mut left = total;
+        while left > 0 {
+            let n = chunk.len().min(left);
+            for c in chunk[..n].iter_mut() {
+                *c = color;
+            }
+            self.write_pixels(&chunk[..n]);
+            left -= n;
+        }
+    }
+
+    /// 显示单个 8x16 ASCII 字符 (对应官方 LCD_ShowChar size=16)
+    pub fn show_char(&mut self, x: u16, y: u16, ch: u8, fg: u16, bg: u16) {
+        if !(0x20..=0x7E).contains(&ch) || x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
+            return;
+        }
+        let glyph = &FONT_1608[(ch - 0x20) as usize];
+        self.set_window(x, y, x + 7, y + 15);
+        self.write_cmd(0x2C); // GRAM 写入
+        let mut pixels = [0u16; 128];
+        for row in 0..16 {
+            let bits = glyph[row];
+            for col in 0..8 {
+                pixels[row * 8 + col] = if bits & (0x80 >> col) != 0 { fg } else { bg };
+            }
+        }
+        self.write_pixels(&pixels);
+    }
+
+    /// 显示 ASCII 字符串, 逐字符推进 (对应官方 LCD_ShowString, 16 像素高字体)
+    pub fn show_string(&mut self, mut x: u16, mut y: u16, s: &str, fg: u16, bg: u16) {
+        for b in s.bytes() {
+            if b == b'\n' {
+                y += 16;
+                continue;
+            }
+            if x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
+                break;
+            }
+            self.show_char(x, y, b, fg, bg);
+            x += 8;
+        }
+    }
+}

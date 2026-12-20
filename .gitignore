@@ -1,0 +1,10 @@
+# Rust build artifacts
+/target/
+/desktop/target/
+/firmware/target/
+
+# editor / OS
+*.swp
+*.swo
+*~
+.DS_Store
