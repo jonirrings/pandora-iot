@@ -330,6 +330,33 @@ fn format_ip_for_log(ip: IpAddress) -> ([u8; 16], bool) {
     }
 }
 
+fn parse_i64_ascii(s: &[u8]) -> Option<i64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let mut neg = false;
+    if s[0] == b'-' {
+        neg = true;
+        i = 1;
+    } else if s[0] == b'+' {
+        i = 1;
+    }
+    if i >= s.len() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    while i < s.len() {
+        let c = s[i];
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as i64)?;
+        i += 1;
+    }
+    Some(if neg { -v } else { v })
+}
+
 pub struct NetStack {
     mac: [u8; 6],
     device: WicedDevice,
@@ -371,6 +398,10 @@ pub struct NetStack {
     tcp_connect_pending: bool,
     had_dhcp: bool,
     pub tx_frames: u32,
+
+    rx_line: [u8; 96],
+    rx_line_len: u8,
+    time_sync_utc: Option<i64>,
 }
 
 fn csum_add(sum: &mut u32, data: &[u8]) {
@@ -582,6 +613,9 @@ impl NetStack {
             tcp_connect_pending: false,
             had_dhcp: false,
             tx_frames: 0,
+            rx_line: [0u8; 96],
+            rx_line_len: 0,
+            time_sync_utc: None,
         };
         NET_CELL.init(net)
     }
@@ -959,6 +993,9 @@ impl NetStack {
             self.tcp_connect_pending = false;
             defmt::warn!("NET TCP disconnected (state={})", tcp_state_name(state));
         }
+        if connected {
+            self.poll_tcp_rx();
+        }
     }
 
     pub fn is_tcp_connected(&self) -> bool {
@@ -989,6 +1026,52 @@ impl NetStack {
 
     pub fn prefix_len(&self) -> u8 {
         self.prefix_len
+    }
+
+    /// 读取服务器通过 TCP 发来的文本命令 (如 $TIME,<unix_utc>)
+    fn poll_tcp_rx(&mut self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = {
+                let sock = self.sockets.get_mut::<tcp::Socket>(self.tcp_handle);
+                if sock.state() != tcp::State::Established || !sock.can_recv() {
+                    break;
+                }
+                match sock.recv_slice(&mut buf) {
+                    Ok(n) => n,
+                    Err(_) => break,
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            for &b in &buf[..n] {
+                if b == b'\n' {
+                    let mut line = &self.rx_line[..self.rx_line_len as usize];
+                    if line.last() == Some(&b'\r') {
+                        line = &line[..line.len() - 1];
+                    }
+                    if let Some(rest) = line.strip_prefix(b"$TIME,") {
+                        if let Some(v) = parse_i64_ascii(rest) {
+                            self.time_sync_utc = Some(v);
+                            defmt::info!("NET TIME rx: {} (UTC epoch)", v);
+                        }
+                    }
+                    self.rx_line_len = 0;
+                } else if (self.rx_line_len as usize) < self.rx_line.len() {
+                    let idx = self.rx_line_len as usize;
+                    self.rx_line[idx] = b;
+                    self.rx_line_len += 1;
+                } else {
+                    self.rx_line_len = 0;
+                }
+            }
+        }
+    }
+
+    /// 取出最近一次服务器下发的时间戳 (Unix UTC 秒)
+    pub fn take_time_sync(&mut self) -> Option<i64> {
+        self.time_sync_utc.take()
     }
 
     /// 向 TCP 服务器发送一段数据 (需随后调用 poll 实际发出)

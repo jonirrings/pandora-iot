@@ -97,7 +97,9 @@ impl W25q128 {
 
     /// 轮询等待写/擦除完成 (WIP 位清零)
     pub fn wait_ready(&mut self) {
-        while self.read_status() & 0x01 != 0 {}
+        while self.read_status() & 0x01 != 0 {
+            crate::wwdg_pet();
+        }
     }
 }
 

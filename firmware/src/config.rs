@@ -15,6 +15,10 @@ pub struct NodeConfig {
     /// 可选: 手动指定 DNS 服务器 (IP 字面量)，留空则使用 DHCPv4 下发的 DNS
     pub dns_server: [u8; 64],
     pub dns_len: u8,
+    /// 无操作自动进入待机的秒数 (默认 20s)
+    pub standby_sec: u16,
+    /// 显示时区偏移 (小时), RTC 内部保存 UTC; 默认 +8 (Asia/Shanghai)
+    pub tz_offset_hours: i8,
 }
 
 impl NodeConfig {
@@ -29,6 +33,8 @@ impl NodeConfig {
             server_port: 0,
             dns_server: [0; 64],
             dns_len: 0,
+            standby_sec: 20,
+            tz_offset_hours: 8,
         }
     }
 
@@ -102,6 +108,40 @@ impl NodeConfig {
         Some(val)
     }
 
+    fn parse_tz_offset(s: &[u8]) -> Option<i8> {
+        let mut v = s;
+        if v.len() >= 3
+            && (v[..3].eq_ignore_ascii_case(b"UTC") || v[..3].eq_ignore_ascii_case(b"GMT"))
+        {
+            v = &v[3..];
+        }
+        if v.is_empty() {
+            return None;
+        }
+        let mut neg = false;
+        if v[0] == b'+' {
+            v = &v[1..];
+        } else if v[0] == b'-' {
+            neg = true;
+            v = &v[1..];
+        }
+        if v.is_empty() || v.len() > 2 {
+            return None;
+        }
+        let mut n: i32 = 0;
+        for &c in v {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n = n * 10 + (c - b'0') as i32;
+        }
+        let val = if neg { -n } else { n };
+        if !(-12..=14).contains(&val) {
+            return None;
+        }
+        Some(val as i8)
+    }
+
     /// 解析配置文件文本；成功返回 true 并更新 self
     pub fn load(&mut self, data: &[u8]) -> bool {
         let mut ssid = [0u8; 33];
@@ -113,6 +153,8 @@ impl NodeConfig {
         let mut port: u16 = 0;
         let mut dns = [0u8; 64];
         let mut dns_len = 0usize;
+        let mut standby_sec: u16 = 20;
+        let mut tz_offset_hours: i8 = 8;
         let mut have_ssid = false;
         let mut have_pass = false;
         let mut have_host = false;
@@ -170,6 +212,21 @@ impl NodeConfig {
                     dns[..h.len()].copy_from_slice(h);
                     dns_len = h.len();
                 }
+                b"standby_sec" => {
+                    let Some(v) = Self::parse_u16(val) else {
+                        return false;
+                    };
+                    if !(5..=3600).contains(&v) {
+                        return false;
+                    }
+                    standby_sec = v;
+                }
+                b"tz_offset" | b"timezone" => {
+                    let Some(v) = Self::parse_tz_offset(val) else {
+                        return false;
+                    };
+                    tz_offset_hours = v;
+                }
                 _ => {}
             }
         }
@@ -186,6 +243,8 @@ impl NodeConfig {
         self.server_port = port;
         self.dns_server = dns;
         self.dns_len = dns_len as u8;
+        self.standby_sec = standby_sec;
+        self.tz_offset_hours = tz_offset_hours;
         true
     }
 }

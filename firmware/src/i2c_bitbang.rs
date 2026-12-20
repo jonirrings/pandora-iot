@@ -1,62 +1,115 @@
 #![allow(dead_code)]
 
-//! 软件模拟 I2C (bit-bang): PC0=SCL, PC1=SDA
-//! 时序与操作序列对齐正点原子裸机例程实验20 的 myiic.c:
-//! 半周期约 2us (80MHz 下 asm::delay(80))，SDA 在输入/输出间按官方流程切换。
+//! 软件模拟 I2C (bit-bang): 支持两条 SCL + 共享 SDA
+//! 总线 0: SCL=PC0, SDA=PC1  (ICM20608 @0x68, AP3216C @0x1E)
+//! 总线 1: SCL=PD6, SDA=PC1  (AHT10 @0x38)
+//! 时序与操作序列对齐正点原子裸机例程 myiic.c: 半周期约 2us。
 
 use embassy_stm32::gpio::{Flex, Pin, Pull, Speed};
 use embassy_stm32::Peri;
 
-/// 约 2us 延时: asm::delay(n) 每次循环约 2 个周期, 80MHz 下 delay(80) ≈ 2us
 #[inline(always)]
 fn delay() {
     cortex_m::asm::delay(80);
 }
 
 pub struct BitI2c {
-    scl: Flex<'static>,
+    scl0: Flex<'static>,
+    scl1: Option<Flex<'static>>,
     sda: Flex<'static>,
+    active: u8,
 }
 
 impl BitI2c {
-    /// 对应 myiic.c 的 IIC_Init: PC0/PC1 推挽输出, 初始均拉高
     pub fn new(scl: Peri<'static, impl Pin>, sda: Peri<'static, impl Pin>) -> Self {
-        let mut scl = Flex::new(scl);
+        let mut scl0 = Flex::new(scl);
         let mut sda = Flex::new(sda);
-        scl.set_as_output(Speed::High);
+        scl0.set_as_output(Speed::High);
         sda.set_as_output(Speed::High);
-        scl.set_high();
+        scl0.set_high();
         sda.set_high();
-        Self { scl, sda }
+        Self {
+            scl0,
+            scl1: None,
+            sda,
+            active: 0,
+        }
+    }
+
+    pub fn new_dual(
+        scl0: Peri<'static, impl Pin>,
+        scl1: Peri<'static, impl Pin>,
+        sda: Peri<'static, impl Pin>,
+    ) -> Self {
+        let mut scl0 = Flex::new(scl0);
+        let mut scl1 = Flex::new(scl1);
+        let mut sda = Flex::new(sda);
+        scl0.set_as_output(Speed::High);
+        scl1.set_as_output(Speed::High);
+        sda.set_as_output(Speed::High);
+        scl0.set_high();
+        scl1.set_high();
+        sda.set_high();
+        Self {
+            scl0,
+            scl1: Some(scl1),
+            sda,
+            active: 0,
+        }
+    }
+
+    /// 选择 SCL 线: 0=PC0 (ICM20608/AP3216C), 1=PD6 (AHT10)
+    pub fn select(&mut self, line: u8) {
+        if line != self.active {
+            self.scl_high();
+            self.active = line;
+            self.scl_high();
+        }
+    }
+
+    fn scl_high(&mut self) {
+        if self.active == 0 {
+            self.scl0.set_high();
+        } else if let Some(s) = self.scl1.as_mut() {
+            s.set_high();
+        }
+    }
+
+    fn scl_low(&mut self) {
+        if self.active == 0 {
+            self.scl0.set_low();
+        } else if let Some(s) = self.scl1.as_mut() {
+            s.set_low();
+        }
     }
 
     /// START: SCL 高时 SDA 由高到低
     pub fn start(&mut self) {
         self.sda.set_as_output(Speed::High);
         self.sda.set_high();
-        self.scl.set_high();
+        self.scl_high();
         delay();
         self.sda.set_low();
         delay();
-        self.scl.set_low();
+        self.scl_low();
     }
 
-    /// STOP: SCL 高时 SDA 由低到高
+    /// STOP: SCL 高时 SDA 由低到高, 结束后总线空闲 (SCL/SDA 均高)
     pub fn stop(&mut self) {
         self.sda.set_as_output(Speed::High);
         self.sda.set_low();
-        self.scl.set_high();
+        self.scl_high();
         delay();
         self.sda.set_high();
         delay();
-        self.scl.set_low();
+        self.scl_high();
     }
 
-    /// 等待从机 ACK (对应 IIC_Wait_Ack). 返回 true 表示收到 ACK (SDA 低)
+    /// 等待从机 ACK, true 表示收到 ACK
     pub fn wait_ack(&mut self) -> bool {
         self.sda.set_as_input(Pull::Up);
         delay();
-        self.scl.set_high();
+        self.scl_high();
         delay();
         let mut err = 0;
         while self.sda.is_high() {
@@ -66,14 +119,14 @@ impl BitI2c {
                 return false;
             }
         }
-        self.scl.set_low();
+        self.scl_low();
         true
     }
 
-    /// 发送一个字节 (对应 IIC_Send_Byte), 不处理 ACK
+    /// 发送一个字节 (不含 ACK)
     pub fn write_byte(&mut self, byte: u8) {
         self.sda.set_as_output(Speed::High);
-        self.scl.set_low();
+        self.scl_low();
         let mut txd = byte;
         for _ in 0..8 {
             if txd & 0x80 != 0 {
@@ -82,15 +135,15 @@ impl BitI2c {
                 self.sda.set_low();
             }
             txd <<= 1;
-            self.scl.set_high();
+            self.scl_high();
             delay();
-            self.scl.set_low();
+            self.scl_low();
             delay();
         }
     }
 
     fn send_ack(&mut self, ack: bool) {
-        self.scl.set_low();
+        self.scl_low();
         self.sda.set_as_output(Speed::High);
         if ack {
             self.sda.set_low();
@@ -98,19 +151,19 @@ impl BitI2c {
             self.sda.set_high();
         }
         delay();
-        self.scl.set_high();
+        self.scl_high();
         delay();
-        self.scl.set_low();
+        self.scl_low();
     }
 
-    /// 读一个字节 (对应 IIC_Read_Byte), ack=true 回 ACK, false 回 NACK
+    /// 读一个字节, ack=true 回 ACK, false 回 NACK
     pub fn read_byte(&mut self, ack: bool) -> u8 {
         self.sda.set_as_input(Pull::Up);
         let mut receive = 0u8;
         for _ in 0..8 {
-            self.scl.set_low();
+            self.scl_low();
             delay();
-            self.scl.set_high();
+            self.scl_high();
             receive <<= 1;
             if self.sda.is_high() {
                 receive |= 1;
@@ -121,7 +174,7 @@ impl BitI2c {
         receive
     }
 
-    /// 写单字节寄存器 (对应 MPU_Write_Byte / MPU_Write_Len)
+    /// 写单字节寄存器
     pub fn write_reg(&mut self, addr: u8, reg: u8, val: u8) -> bool {
         self.start();
         self.write_byte(addr << 1);
@@ -140,7 +193,42 @@ impl BitI2c {
         ok
     }
 
-    /// 连续读多个寄存器 (对应 MPU_Read_Len)
+    /// 连续读写数据字节 (无寄存器地址), 供 AHT10 命令/读取使用
+    pub fn write_bytes(&mut self, addr: u8, data: &[u8]) -> bool {
+        self.start();
+        self.write_byte(addr << 1);
+        if !self.wait_ack() {
+            self.stop();
+            return false;
+        }
+        let mut ok = true;
+        for &b in data {
+            self.write_byte(b);
+            if !self.wait_ack() {
+                ok = false;
+                break;
+            }
+        }
+        self.stop();
+        ok
+    }
+
+    pub fn read_bytes(&mut self, addr: u8, buf: &mut [u8]) -> bool {
+        self.start();
+        self.write_byte((addr << 1) | 1);
+        if !self.wait_ack() {
+            self.stop();
+            return false;
+        }
+        let n = buf.len();
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = self.read_byte(i != n - 1);
+        }
+        self.stop();
+        true
+    }
+
+    /// 连续读多个寄存器
     pub fn read_regs(&mut self, addr: u8, reg: u8, buf: &mut [u8]) -> bool {
         self.start();
         self.write_byte(addr << 1);
@@ -149,13 +237,13 @@ impl BitI2c {
             return false;
         }
         self.write_byte(reg);
-        self.wait_ack(); // 官方此处不检查返回值
+        self.wait_ack();
         self.start();
         self.write_byte((addr << 1) | 1);
         self.wait_ack();
         let n = buf.len();
         for (i, b) in buf.iter_mut().enumerate() {
-            *b = self.read_byte(i != n - 1); // 最后一个字节回 NACK
+            *b = self.read_byte(i != n - 1);
         }
         self.stop();
         true

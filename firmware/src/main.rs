@@ -4,21 +4,38 @@
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::Spawner;
-use embassy_stm32::gpio::{Input, Level, Output, Pull, Speed};
-use embassy_stm32::rcc::{
-    Config as RccConfig, Hse, HseMode, Pll, PllMul, PllPreDiv, PllQDiv, PllRDiv, PllSource, Sysclk,
+use embassy_stm32::adc::{Adc, SampleTime};
+use embassy_stm32::dac::{Ch1, DacChannel, Value};
+use embassy_stm32::exti::ExtiInput;
+use embassy_stm32::interrupt::typelevel::{
+    Handler, Interrupt, EXTI1, EXTI9_5, EXTI15_10, RTC_WKUP, TIM2, TIM4,
 };
+use embassy_stm32::gpio::{Level, Output, Pull, Speed};
+use embassy_stm32::mode::Async;
+use embassy_stm32::rcc::{
+    Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPreDiv, PllQDiv, PllRDiv,
+    PllSource, Sysclk,
+};
+use embassy_stm32::pac::exti::regs::Lines;
+use embassy_stm32::rng::Rng;
+use embassy_stm32::rtc::{DateTime, DayOfWeek, Rtc, RtcTimeProvider};
+use embassy_stm32::wdg::{IndependentWatchdog, WindowWatchdog};
 use embassy_stm32::sdmmc::{Config as SdmmcConfig, Sdmmc};
 use embassy_stm32::spi::{Config as SpiConfig, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::usart::{Config as UartConfig, UartTx};
-use embassy_time::{Duration, Timer};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
 
+mod aht10;
+mod ap3216c;
 mod config;
 mod fat32;
 mod font;
 mod i2c_bitbang;
 mod icm20608;
+mod ir;
 mod lcd;
 mod net;
 mod sd_card;
@@ -36,6 +53,19 @@ embassy_stm32::bind_interrupts!(struct ApSdIrqs {
     DMA2_CHANNEL4 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH4>;
 });
 
+// 按键 EXTI: KEY0=PD10(EXTI10), KEY1=PD9(EXTI9), KEY2=PD8(EXTI8)
+embassy_stm32::bind_interrupts!(struct KeyIrqs {
+    EXTI9_5 => embassy_stm32::exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI9_5>;
+    EXTI15_10 => embassy_stm32::exti::InterruptHandler<embassy_stm32::interrupt::typelevel::EXTI15_10>;
+});
+
+// 硬件随机数 RNG
+embassy_stm32::bind_interrupts!(struct RngIrqs {
+    RNG => embassy_stm32::rng::InterruptHandler<embassy_stm32::peripherals::RNG>;
+});
+
+use aht10::Aht10;
+use ap3216c::Ap3216c;
 use config::NodeConfig;
 use fat32::Fat32;
 use i2c_bitbang::BitI2c;
@@ -56,13 +86,388 @@ fn defmt_panic() -> ! {
     panic_probe::hard_fault()
 }
 
-const PAGE_COUNT: u8 = 3;
+const PAGE_COUNT: u8 = 6;
 const PAGE_IMU: u8 = 0;
 const PAGE_SYS: u8 = 1;
 const PAGE_NET: u8 = 2;
+const PAGE_DIAG: u8 = 3;
+const PAGE_IR: u8 = 4;
+const PAGE_BUZZ: u8 = 5;
 
 /// RGB 走马灯开关 (KEY1 控制)
 static LED_ENABLED: AtomicBool = AtomicBool::new(true);
+/// 按键 EXTI 事件位: bit0 KEY0, bit1 KEY1, bit2 KEY2
+static KEY_EVENTS: AtomicU8 = AtomicU8::new(0);
+static WWDG_ACTIVE: AtomicBool = AtomicBool::new(false);
+static AHT_VALID: AtomicBool = AtomicBool::new(false);
+static AHT_TEMP_TENTHS: AtomicI32 = AtomicI32::new(0);
+static AHT_HUM_TENTHS: AtomicU32 = AtomicU32::new(0);
+static AP_VALID: AtomicBool = AtomicBool::new(false);
+static AP_IR: AtomicU32 = AtomicU32::new(0);
+static AP_PS: AtomicU32 = AtomicU32::new(0);
+static AP_ALS: AtomicU32 = AtomicU32::new(0);
+static RNG_LAST: AtomicU32 = AtomicU32::new(0);
+static ADC_VREF_RAW: AtomicU32 = AtomicU32::new(0);
+static ADC_TEMP_RAW: AtomicU32 = AtomicU32::new(0);
+static ADC_TEMP_TENTHS: AtomicI32 = AtomicI32::new(0);
+static DAC_LAST: AtomicU32 = AtomicU32::new(0);
+static TIM4_TICKS: AtomicU32 = AtomicU32::new(0);
+static BEEPING: AtomicBool = AtomicBool::new(false);
+static BEEP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// 显示时区偏移 (小时), RTC 内部保存 UTC, 显示时换算为本地时间
+static TZ_OFFSET_HOURS: AtomicI32 = AtomicI32::new(8);
+/// 启动/联网等待期间由 TIM4 中断驱动 RGB 指示, 进入主循环后关闭
+static BOOT_LED_ACTIVE: AtomicBool = AtomicBool::new(true);
+static BOOT_LED_STEP: AtomicU8 = AtomicU8::new(0);
+static TIM4_SUBTICKS: AtomicU8 = AtomicU8::new(0);
+
+// TIM4 4Hz 更新中断: 每 4 次累加 1Hz 计数; 启动阶段同时驱动 RGB 灯
+struct Tim4Handler;
+impl Handler<TIM4> for Tim4Handler {
+    unsafe fn on_interrupt() {
+        let regs = embassy_stm32::pac::TIM4;
+        regs.sr().modify(|w| w.set_uif(false));
+        if TIM4_SUBTICKS.fetch_add(1, Ordering::Relaxed) >= 3 {
+            TIM4_SUBTICKS.store(0, Ordering::Relaxed);
+            TIM4_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        if BOOT_LED_ACTIVE.load(Ordering::Relaxed) {
+            let step = BOOT_LED_STEP.fetch_add(1, Ordering::Relaxed) % 3;
+            embassy_stm32::pac::GPIOE.bsrr().write(|w| match step {
+                0 => {
+                    w.set_br(7, true); // red on (active low)
+                    w.set_bs(8, true);
+                    w.set_bs(9, true);
+                }
+                1 => {
+                    w.set_bs(7, true);
+                    w.set_br(8, true);
+                    w.set_bs(9, true);
+                }
+                _ => {
+                    w.set_bs(7, true);
+                    w.set_bs(8, true);
+                    w.set_br(9, true);
+                }
+            });
+        }
+    }
+}
+embassy_stm32::bind_interrupts!(struct Tim4Irqs {
+    TIM4 => Tim4Handler;
+});
+
+static IR_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+static WKUP_COUNT: AtomicU32 = AtomicU32::new(0);
+
+// PB1 (红外) EXTI1 下降沿唤醒 (PB1 同时作为 TIM3_CH4 输入捕获)
+struct Exti1Handler;
+impl Handler<EXTI1> for Exti1Handler {
+    unsafe fn on_interrupt() {
+        embassy_stm32::pac::EXTI
+            .pr(0)
+            .write_value(Lines(1 << 1));
+        IR_WAKE_PENDING.store(true, Ordering::Relaxed);
+    }
+}
+
+// RTC 周期唤醒 (Stop2 下慢闪 RGB / 喂看门狗)
+struct RtcWkupHandler;
+impl Handler<RTC_WKUP> for RtcWkupHandler {
+    unsafe fn on_interrupt() {
+        let rtc = embassy_stm32::pac::RTC;
+        rtc.isr().modify(|w| w.set_wutf(false));
+        embassy_stm32::pac::EXTI
+            .pr(0)
+            .write_value(Lines(1 << 20));
+    }
+}
+
+embassy_stm32::bind_interrupts!(struct StandbyIrqs {
+    EXTI1 => Exti1Handler;
+    RTC_WKUP => RtcWkupHandler;
+});
+
+fn iwdg_pet_hw() {
+    embassy_stm32::pac::IWDG.kr().write(|w| {
+        w.set_key(embassy_stm32::pac::iwdg::vals::Key::RESET);
+    });
+}
+
+/// 用 TIM4 (10kHz, 100us 计数) 做短暂精确延时, 用于待机慢闪与红外帧等待
+fn tim4_delay_ms(ms: u32) {
+    let start = embassy_stm32::pac::TIM4.cnt().read().cnt() as u32;
+    let target = ms * 10;
+    loop {
+        let now = embassy_stm32::pac::TIM4.cnt().read().cnt() as u32;
+        let elapsed = if now >= start {
+            now - start
+        } else {
+            now + 10_000 - start
+        };
+        if elapsed >= target {
+            break;
+        }
+    }
+}
+
+/// 原始读取唤醒/活动按键: bit0 KEY0(PD10), bit1 KEY1(PD9), bit2 KEY2(PD8), bit3 WK_UP(PC13 高有效)
+fn read_wake_keys() -> u8 {
+    use embassy_stm32::pac::gpio::vals::Idr;
+    let gd = embassy_stm32::pac::GPIOD.idr().read();
+    let mut m = 0u8;
+    if gd.idr(10) == Idr::LOW {
+        m |= 1;
+    }
+    if gd.idr(9) == Idr::LOW {
+        m |= 2;
+    }
+    if gd.idr(8) == Idr::LOW {
+        m |= 4;
+    }
+    let gc = embassy_stm32::pac::GPIOC.idr().read();
+    if gc.idr(13) == Idr::HIGH {
+        m |= 8;
+    }
+    m
+}
+
+/// 配置 PB1 的 EXTI1 下降沿 (与 TIM3_CH4 AF2 复用同一引脚)
+fn configure_standby_exti1() {
+    use embassy_stm32::pac::{EXTI, SYSCFG};
+    SYSCFG.exticr(0).modify(|w| w.set_exti(1, 1)); // EXTICR1 line1 -> Port B
+    EXTI.rtsr(0).modify(|w| w.set_line(1, false));
+    EXTI.ftsr(0).modify(|w| w.set_line(1, true));
+    EXTI.imr(0).modify(|w| w.set_line(1, true));
+    EXTI.pr(0).write_value(Lines(1 << 1));
+    EXTI1::unpend();
+    unsafe { EXTI1::enable() };
+}
+
+/// 配置 RTC 周期唤醒: LSE/16=2048Hz, WUT=4095 -> 2s; EXTI line 20 上升沿唤醒 Stop2
+fn rtc_wakeup_enable() {
+    use embassy_stm32::pac::rtc::vals::Wucksel;
+    use embassy_stm32::pac::{EXTI, PWR, RTC};
+    PWR.cr1().modify(|w| w.set_dbp(true));
+    RTC.wpr().write(|w| w.set_key(0xCA));
+    RTC.wpr().write(|w| w.set_key(0x53));
+    RTC.cr().modify(|w| w.set_wute(false));
+    while !RTC.isr().read().wutwf() {}
+    RTC.isr().modify(|w| w.set_wutf(false));
+    RTC.cr().modify(|w| w.set_wucksel(Wucksel::DIV16));
+    RTC.wutr().write(|w| w.set_wut(4095)); // (4095+1)/2048Hz = 2s
+    RTC.cr().modify(|w| w.set_wute(true));
+    RTC.cr().modify(|w| w.set_wutie(true));
+    EXTI.rtsr(0).modify(|w| w.set_line(20, true));
+    EXTI.ftsr(0).modify(|w| w.set_line(20, false));
+    EXTI.imr(0).modify(|w| w.set_line(20, true));
+    EXTI.pr(0).write_value(Lines(1 << 20));
+    RTC_WKUP::unpend();
+    unsafe { RTC_WKUP::enable() };
+}
+
+fn rtc_wakeup_disable() {
+    use embassy_stm32::pac::{EXTI, RTC};
+    RTC.cr().modify(|w| {
+        w.set_wute(false);
+        w.set_wutie(false);
+    });
+    RTC.isr().modify(|w| w.set_wutf(false));
+    EXTI.imr(0).modify(|w| w.set_line(20, false));
+    EXTI.pr(0).write_value(Lines(1 << 20));
+    RTC_WKUP::disable();
+    RTC_WKUP::unpend();
+}
+
+/// Stop2 唤醒后 HSI16 -> PLL(16/4*40=160MHz, R/2=80MHz, Q/4=40MHz) 恢复系统时钟
+fn restore_clocks_after_stop() {
+    use embassy_stm32::pac::rcc::vals::{Adcsel, Clk48sel, Pllm, Plln, Pllq, Pllr, Pllsrc, Sw};
+    use embassy_stm32::pac::{FLASH, RCC};
+    // 若 WFI 未真正进入 Stop2 (仍由 PLL 运行), 不要关闭正在使用的 PLL
+    if RCC.cfgr().read().sw() == Sw::PLL1_R && RCC.cr().read().pllon() {
+        return;
+    }
+    RCC.cr().modify(|w| w.set_hsion(true));
+    while !RCC.cr().read().hsirdy() {}
+    if RCC.cr().read().pllon() {
+        RCC.cr().modify(|w| w.set_pllon(false));
+    }
+    while RCC.cr().read().pllrdy() {}
+    if RCC.cfgr().read().sw() != Sw::HSI {
+        RCC.cfgr().modify(|w| w.set_sw(Sw::HSI));
+        while RCC.cfgr().read().sws() != Sw::HSI {}
+    }
+    FLASH.acr().modify(|w| w.set_latency(4));
+    RCC.pllcfgr().modify(|w| {
+        w.set_pllsrc(Pllsrc::HSI);
+        w.set_pllm(Pllm::DIV4);
+        w.set_plln(Plln::MUL40);
+        w.set_pllq(Pllq::DIV4);
+        w.set_pllqen(true);
+        w.set_pllren(true);
+        w.set_pllr(Pllr::DIV2);
+    });
+    RCC.cr().modify(|w| w.set_pllon(true));
+    while !RCC.cr().read().pllrdy() {}
+    RCC.cfgr().modify(|w| w.set_sw(Sw::PLL1_R));
+    while RCC.cfgr().read().sws() != Sw::PLL1_R {}
+    RCC.ccipr().modify(|w| {
+        w.set_clk48sel(Clk48sel::PLL1_Q);
+        w.set_adcsel(Adcsel::SYS);
+    });
+}
+
+/// 进入 STOP2 等待任一唤醒源 (WK_UP/KEY/IR/RTC)
+fn stop2_wfi() {
+    use embassy_stm32::pac::pwr::vals::Lpms;
+    use embassy_stm32::pac::rcc::vals::Stopwuck;
+    use embassy_stm32::pac::{EXTI, PWR, RCC};
+    let mut scb: cortex_m::peripheral::SCB = unsafe { core::mem::transmute(()) };
+    cortex_m::interrupt::free(|_| {
+        {
+            RCC.cfgr().modify(|w| w.set_stopwuck(Stopwuck::HSI));
+            PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP2));
+            EXTI.pr(0).write_value(Lines(0xFFFF_FFFF));
+            EXTI.pr(1).write_value(Lines(0xFFFF_FFFF));
+            EXTI1::unpend();
+            EXTI9_5::unpend();
+            EXTI15_10::unpend();
+            RTC_WKUP::unpend();
+            scb.set_sleepdeep();
+            cortex_m::asm::dsb();
+            cortex_m::asm::wfi();
+            scb.clear_sleepdeep();
+            PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP0));
+        }
+    });
+}
+
+/// 待机循环: 背光关闭, 每 2s RTC 唤醒慢闪 RGB (亮 15ms), 喂看门狗;
+/// 任意板载按键 / WK_UP / 红外遥控 POWER 立即唤醒退出
+fn standby_loop(
+    red: &mut Output<'static>,
+    green: &mut Output<'static>,
+    blue: &mut Output<'static>,
+) -> u8 {
+    // 暂停 embassy 时间驱动 TIM2 中断, 避免 WFI 被周期 tick 立即唤醒
+    TIM2::disable();
+    TIM2::unpend();
+    TIM4::disable();
+    TIM4::unpend();
+    embassy_stm32::pac::TIM2.sr().modify(|w| w.set_uif(false));
+    embassy_stm32::pac::TIM2.dier().modify(|w| w.set_uie(false));
+    embassy_stm32::pac::TIM4.sr().modify(|w| w.set_uif(false));
+    configure_standby_exti1();
+    rtc_wakeup_enable();
+    let mut flash_idx: u8 = 0;
+    let wake_reason: u8;
+
+    loop {
+        let keys = read_wake_keys();
+        if keys != 0 {
+            wake_reason = keys;
+            break;
+        }
+        IR_WAKE_PENDING.store(false, Ordering::Relaxed);
+        ir::prepare_standby();
+        red.set_high();
+        green.set_high();
+        blue.set_high();
+        wwdg_pet();
+        iwdg_pet_hw();
+        stop2_wfi();
+        // 被 EXTI/RTC 唤醒后立即恢复时钟
+        restore_clocks_after_stop();
+        wwdg_pet();
+        iwdg_pet_hw();
+        let ir_woke = IR_WAKE_PENDING.swap(false, Ordering::Relaxed);
+        let keys = read_wake_keys();
+        if keys != 0 {
+            wake_reason = keys;
+            break;
+        }
+        if ir_woke {
+            ir::arm_after_wake();
+            let mut power = false;
+            // 等待完整 NEC 帧解码 (~67ms), 期间每 ~8ms 喂一次 WWDG
+            for _ in 0..12 {
+                tim4_delay_ms(8);
+                wwdg_pet();
+                while let Some(ev) = ir::scan() {
+                    if ev.repeat == 0 && ev.key == 162 {
+                        power = true;
+                    }
+                }
+                if power {
+                    break;
+                }
+            }
+            if power {
+                wake_reason = 0x10;
+                break;
+            }
+            continue; // 非 POWER 红外键忽略, 继续待机
+        }
+        // RTC 周期唤醒: 慢闪 RGB (减少亮灯时间 150ms->15ms, 间隔增到 2s)
+        if LED_ENABLED.load(Ordering::Relaxed) {
+            let c = flash_idx % 3;
+            flash_idx = flash_idx.wrapping_add(1);
+            match c {
+                0 => {
+                    red.set_low();
+                    green.set_high();
+                    blue.set_high();
+                }
+                1 => {
+                    red.set_high();
+                    green.set_low();
+                    blue.set_high();
+                }
+                _ => {
+                    red.set_high();
+                    green.set_high();
+                    blue.set_low();
+                }
+            }
+            wwdg_pet();
+            tim4_delay_ms(15);
+        }
+        red.set_high();
+        green.set_high();
+        blue.set_high();
+    }
+
+    rtc_wakeup_disable();
+    embassy_stm32::pac::EXTI
+        .imr(0)
+        .modify(|w| w.set_line(1, false));
+    embassy_stm32::pac::EXTI
+        .pr(0)
+        .write_value(Lines(1 << 1));
+    EXTI1::unpend();
+    ir::arm_after_wake();
+    TIM2::unpend();
+    embassy_stm32::pac::TIM2.sr().modify(|w| w.set_uif(false));
+    embassy_stm32::pac::TIM2.dier().modify(|w| w.set_uie(true));
+    unsafe { TIM2::enable() };
+    embassy_stm32::pac::TIM4.sr().modify(|w| w.set_uif(false));
+    TIM4::unpend();
+    unsafe { TIM4::enable() };
+    red.set_high();
+    green.set_high();
+    blue.set_high();
+    wake_reason
+}
+
+/// 供 wiced 泵/阻塞等待期间顺手喂窗口看门狗 (window=0 时任意时刻喂狗安全)
+pub(crate) fn wwdg_pet() {
+    if WWDG_ACTIVE.load(Ordering::Relaxed) {
+        embassy_stm32::pac::WWDG.cr().write(|cr| {
+            cr.set_t(125); // timeout=25ms, prescaler x8 -> T=0x7D
+            cr.set_wdga(true);
+        });
+    }
+}
 
 // AP6181 WiFi 状态 (网络页显示)
 const WIFI_ST_NONE: u8 = 0;
@@ -164,13 +569,128 @@ const FW_FLASHED: u8 = 3;
 const FW_BAD: u8 = 4;
 const FW_ERROR: u8 = 5;
 
-/// 标题栏: 左侧名称, 右侧页码
-fn draw_header(lcd: &mut Lcd, page: u8) {
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m as i64) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    (y as i32, m as u32, d as u32)
+}
+
+fn weekday_from_days(days: i64) -> DayOfWeek {
+    match (days + 4).rem_euclid(7) {
+        0 => DayOfWeek::Sunday,
+        1 => DayOfWeek::Monday,
+        2 => DayOfWeek::Tuesday,
+        3 => DayOfWeek::Wednesday,
+        4 => DayOfWeek::Thursday,
+        5 => DayOfWeek::Friday,
+        _ => DayOfWeek::Saturday,
+    }
+}
+
+fn unix_to_datetime(secs: i64) -> Option<DateTime> {
+    let days = secs.div_euclid(86400);
+    let sod = secs.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    DateTime::from(
+        y as u16,
+        m as u8,
+        d as u8,
+        weekday_from_days(days),
+        (sod / 3600) as u8,
+        ((sod % 3600) / 60) as u8,
+        (sod % 60) as u8,
+        0,
+    )
+    .ok()
+}
+
+fn datetime_to_unix(dt: &DateTime) -> i64 {
+    let days = days_from_civil(dt.year() as i32, dt.month() as u32, dt.day() as u32);
+    days * 86400 + dt.hour() as i64 * 3600 + dt.minute() as i64 * 60 + dt.second() as i64
+}
+
+/// 标题栏时间: RTC 存 UTC, 按配置时区换算为本地时间并显示 UTC±N 标记
+/// 布局: [日期时间 19 字符 x4..155] [UTC±N x160..207] [页码 x212..235]
+fn show_header_time(lcd: &mut Lcd, rtc: &RtcTimeProvider) {
+    let tz = TZ_OFFSET_HOURS.load(Ordering::Relaxed);
+    let mut lb = LineBuf::new();
+    let mut rendered = false;
+    if let Ok(utc) = rtc.now() {
+        let local_secs = datetime_to_unix(&utc) + tz as i64 * 3600;
+        if let Some(dt) = unix_to_datetime(local_secs) {
+            let _ = core::fmt::write(
+                &mut lb,
+                format_args!(
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second()
+                ),
+            );
+            rendered = true;
+        }
+    }
+    if !rendered {
+        let _ = core::fmt::write(&mut lb, format_args!("----.--.-- --:--:--"));
+    }
+    lcd.show_string(4, 4, lb.as_str(), COLOR_WHITE, COLOR_BLUE);
+
+    lcd.fill_rect(160, 4, 207, 19, COLOR_BLUE);
+    let mut tzb = LineBuf::new();
+    if tz == 0 {
+        let _ = core::fmt::write(&mut tzb, format_args!("UTC"));
+    } else {
+        let _ = core::fmt::write(&mut tzb, format_args!("UTC{:+}", tz));
+    }
+    lcd.show_string(160, 4, tzb.as_str(), COLOR_CYAN, COLOR_BLUE);
+}
+
+/// 标题栏: 日期时间 + 时区标记 + 右侧页码
+fn draw_header(lcd: &mut Lcd, page: u8, rtc: &RtcTimeProvider) {
     lcd.fill_rect(0, 0, LCD_WIDTH - 1, 23, COLOR_BLUE);
-    lcd.show_string(8, 4, "Pandora IoT Node", COLOR_WHITE, COLOR_BLUE);
+    show_header_time(lcd, rtc);
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(&mut lb, format_args!("{}/{}", page + 1, PAGE_COUNT));
-    lcd.show_string(204, 4, lb.as_str(), COLOR_WHITE, COLOR_BLUE);
+    lcd.show_string(212, 4, lb.as_str(), COLOR_WHITE, COLOR_BLUE);
+}
+
+/// 翻页时只刷新标题栏右侧页码区域, 避免整条标题栏/时间重绘
+fn show_header_page(lcd: &mut Lcd, page: u8) {
+    lcd.fill_rect(208, 0, LCD_WIDTH - 1, 23, COLOR_BLUE);
+    let mut lb = LineBuf::new();
+    let _ = core::fmt::write(&mut lb, format_args!("{}/{}", page + 1, PAGE_COUNT));
+    lcd.show_string(212, 4, lb.as_str(), COLOR_WHITE, COLOR_BLUE);
+}
+
+/// 请求切换页面: 目标页与当前页相同时跳过整页重绘
+fn request_page(page: &mut u8, page_changed: &mut bool, target: u8) {
+    if *page == target {
+        defmt::info!("page {} already active, skip redraw", target + 1);
+        return;
+    }
+    *page = target;
+    *page_changed = true;
 }
 
 /// 页脚: 按键提示 + RGB 灯状态
@@ -480,6 +1000,170 @@ fn update_net_dynamic(lcd: &mut Lcd) {
     show_net_sent(lcd);
 }
 
+const DIAG_ROW_Y: [u16; 10] = [30, 48, 66, 84, 102, 120, 138, 156, 174, 192];
+
+fn draw_diag_page(lcd: &mut Lcd) {
+    let labels: [&str; 10] = [
+        "AHT T   :",
+        "AHT RH  :",
+        "AP ALS  :",
+        "AP PS   :",
+        "AP IR   :",
+        "ADC VREF:",
+        "ADC TS  :",
+        "DAC     :",
+        "TIM4 1Hz:",
+        "RNG     :",
+    ];
+    for (i, lab) in labels.iter().enumerate() {
+        lcd.show_string(12, DIAG_ROW_Y[i], lab, COLOR_CYAN, COLOR_BLACK);
+    }
+    update_diag_dynamic(lcd);
+}
+
+fn update_diag_dynamic(lcd: &mut Lcd) {
+    let mut v = LineBuf::new();
+    if AHT_VALID.load(Ordering::Relaxed) {
+        let t = AHT_TEMP_TENTHS.load(Ordering::Relaxed);
+        let (sign, at) = if t < 0 { ("-", -t) } else { (" ", t) };
+        let _ = core::fmt::write(&mut v, format_args!("{}{}.{} C", sign, at / 10, at % 10));
+        lcd.show_string(120, DIAG_ROW_Y[0], v.as_str(), COLOR_YELLOW, COLOR_BLACK);
+    } else {
+        lcd.show_string(120, DIAG_ROW_Y[0], "--", COLOR_RED, COLOR_BLACK);
+    }
+
+    let mut v = LineBuf::new();
+    if AHT_VALID.load(Ordering::Relaxed) {
+        let h = AHT_HUM_TENTHS.load(Ordering::Relaxed);
+        let _ = core::fmt::write(&mut v, format_args!("{}.{} %", h / 10, h % 10));
+        lcd.show_string(120, DIAG_ROW_Y[1], v.as_str(), COLOR_YELLOW, COLOR_BLACK);
+    } else {
+        lcd.show_string(120, DIAG_ROW_Y[1], "--", COLOR_RED, COLOR_BLACK);
+    }
+
+    if AP_VALID.load(Ordering::Relaxed) {
+        let vals = [
+            AP_ALS.load(Ordering::Relaxed),
+            AP_PS.load(Ordering::Relaxed),
+            AP_IR.load(Ordering::Relaxed),
+        ];
+        for (i, val) in vals.iter().enumerate() {
+            let mut b = LineBuf::new();
+            let _ = core::fmt::write(&mut b, format_args!("{:>6}", val));
+            lcd.show_string(120, DIAG_ROW_Y[2 + i], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+        }
+    } else {
+        for y in [DIAG_ROW_Y[2], DIAG_ROW_Y[3], DIAG_ROW_Y[4]] {
+            lcd.show_string(120, y, "--", COLOR_RED, COLOR_BLACK);
+        }
+    }
+
+    // VREFINT: 约 1.2V -> 用 3.3V 参考换算 mV
+    let vr = ADC_VREF_RAW.load(Ordering::Relaxed);
+    let vref_mv = (vr * 3300 + 2047) / 4095;
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(
+        &mut b,
+        format_args!("{:>4} {}mV", vr, vref_mv),
+    );
+    lcd.show_string(120, DIAG_ROW_Y[5], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    // 内部温度传感器通道原始值与电压
+    let tr = ADC_TEMP_RAW.load(Ordering::Relaxed);
+    let tsense_mv = (tr * 3300 + 2047) / 4095;
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("r{} {}mV", tr, tsense_mv));
+    lcd.show_string(120, DIAG_ROW_Y[6], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    // DAC
+    let d = DAC_LAST.load(Ordering::Relaxed);
+    let d_mv = (d * 3300 + 2047) / 4095;
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{:>4} {}mV", d, d_mv));
+    lcd.show_string(120, DIAG_ROW_Y[7], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    // TIM4 1Hz 中断计数
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{}", TIM4_TICKS.load(Ordering::Relaxed)));
+    lcd.show_string(120, DIAG_ROW_Y[8], b.as_str(), COLOR_GREEN, COLOR_BLACK);
+
+    // RNG
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{:08X}", RNG_LAST.load(Ordering::Relaxed)));
+    lcd.show_string(120, DIAG_ROW_Y[9], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+}
+
+const IR_ROW_Y: [u16; 8] = [34, 55, 76, 97, 118, 139, 160, 181];
+
+fn draw_ir_page(lcd: &mut Lcd) {
+    lcd.show_string(12, IR_ROW_Y[0], "Remote  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, IR_ROW_Y[0], "NEC 38kHz", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[1], "Address :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[2], "Key Code:", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[3], "NEC Cmd :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[4], "Symbol  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[5], "Repeat  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[6], "Frames  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(12, IR_ROW_Y[7], "Mapping :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, IR_ROW_Y[7], "PWR=LED U/D=PG", COLOR_YELLOW, COLOR_BLACK);
+    update_ir_dynamic(lcd);
+}
+
+fn update_ir_dynamic(lcd: &mut Lcd) {
+    let st = ir::status();
+    if !st.seen {
+        lcd.show_string(120, IR_ROW_Y[1], "--", COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(120, IR_ROW_Y[2], "--", COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(120, IR_ROW_Y[3], "--", COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(120, IR_ROW_Y[4], "--", COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(120, IR_ROW_Y[5], "--", COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(120, IR_ROW_Y[6], "0", COLOR_YELLOW, COLOR_BLACK);
+        return;
+    }
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("0x{:02X}", st.addr));
+    lcd.show_string(120, IR_ROW_Y[1], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{} 0x{:02X}", st.key, st.key));
+    lcd.show_string(120, IR_ROW_Y[2], b.as_str(), COLOR_GREEN, COLOR_BLACK);
+
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("0x{:02X} ({})", st.nec_cmd, st.nec_cmd));
+    lcd.show_string(120, IR_ROW_Y[3], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    lcd.show_string(120, IR_ROW_Y[4], st.symbol, COLOR_GREEN, COLOR_BLACK);
+
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{}", st.repeat));
+    lcd.show_string(120, IR_ROW_Y[5], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+
+    let mut b = LineBuf::new();
+    let _ = core::fmt::write(&mut b, format_args!("{}", st.total));
+    lcd.show_string(120, IR_ROW_Y[6], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+}
+
+/// 页面 5: 蜂鸣器实验 (默认静音; 仅本页按遥控器 PLAY 短响 120ms)
+fn draw_buzz_page(lcd: &mut Lcd) {
+    const Y: [u16; 8] = [34, 55, 76, 97, 118, 139, 160, 181];
+    lcd.show_string(12, Y[0], "Buzzer  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[0], "PB2 active hi", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[1], "Default :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[1], "OFF (muted)", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(12, Y[2], "Trigger :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[2], "remote PLAY", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[3], "Page    :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[3], "this page only", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[4], "Length  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[4], "120 ms (short)", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[5], "Retrig  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[5], "ignored while on", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[6], "Enter   :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[6], "IR 6 / K0 K2", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(12, Y[7], "Safe    :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(120, Y[7], "no auto beep", COLOR_GREEN, COLOR_BLACK);
+}
+
 fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
     // 清除内容区 (标题栏与页脚之间)
     lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
@@ -487,6 +1171,9 @@ fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: 
         PAGE_IMU => draw_imu_page_static(lcd, info.imu_ok, info.sd_ok),
         PAGE_SYS => draw_sys_page(lcd, info, led_on),
         PAGE_NET => draw_net_page(lcd, cfg),
+        PAGE_DIAG => draw_diag_page(lcd),
+        PAGE_IR => draw_ir_page(lcd),
+        PAGE_BUZZ => draw_buzz_page(lcd),
         _ => {}
     }
 }
@@ -722,16 +1409,48 @@ async fn main(sp: Spawner) {
             divq: Some(PllQDiv::DIV4), // VCO 160MHz / 4 = 40MHz -> SDMMC1 内核时钟
             divr: Some(PllRDiv::DIV2),
         }),
+        ls: LsConfig::default_lse(), // LSE 32.768kHz 供 RTC
         ..RccConfig::new()
     };
     // SDMMC1 内核时钟选择 PLL1_Q (40MHz); 本芯片 embassy 未支持 HSI48/CRS
     config.rcc.mux.clk48sel = embassy_stm32::rcc::mux::Clk48sel::PLL1_Q;
+    // ADC 内核时钟选择 SYSCLK (80MHz, ADC 内部再分频)
+    config.rcc.mux.adcsel = embassy_stm32::rcc::mux::Adcsel::SYS;
     let p = embassy_stm32::init(config);
 
+    // RNG 硬件随机数: 生成 TCP 随机种子并打印样例
+    let mut rng = Rng::new(p.RNG, RngIrqs);
+    let rng_seed = rng.next_u64();
+    let rng_sample = rng.next_u32();
+    defmt::info!("RNG: seed={=u64:#x} sample={=u32:#x}", rng_seed, rng_sample);
+
+    // RTC: LSE 时钟, 内部保存 UTC; 首次上电设占位时间, 之后复位保持走时,
+    // 联网后由桌面端通过 TCP $TIME,<unix_utc> 校准
+    let (mut rtc, rtc_time) = Rtc::new(p.RTC, Default::default());
+    let need_set = match rtc_time.now() {
+        Ok(dt) => dt.year() < 2024,
+        Err(_) => true,
+    };
+    if need_set {
+        if let Ok(dt) = DateTime::from(2026, 12, 20, DayOfWeek::Sunday, 12, 0, 0, 0) {
+            let _ = rtc.set_datetime(dt);
+        }
+    }
+    if let Ok(dt) = rtc_time.now() {
+        defmt::info!(
+            "RTC UTC: {=u16}-{=u8:02}-{=u8:02} {=u8:02}:{=u8:02}:{=u8:02} (set={})",
+            dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), need_set
+        );
+    } else {
+        defmt::warn!("RTC: read failed");
+    }
+
     // RGB LED (共阳极, 低电平点亮): PE7=红 PE8=绿 PE9=蓝, 初始高电平全灭
-    let red = Output::new(p.PE7, Level::High, Speed::Low);
-    let green = Output::new(p.PE8, Level::High, Speed::Low);
-    let blue = Output::new(p.PE9, Level::High, Speed::Low);
+    let mut red = Output::new(p.PE7, Level::High, Speed::Low);
+    let mut green = Output::new(p.PE8, Level::High, Speed::Low);
+    let mut blue = Output::new(p.PE9, Level::High, Speed::Low);
+    // 有源蜂鸣器 PB2 高电平响: 默认拉低保持静音, 仅蜂鸣器页遥控 PLAY 触发 120ms
+    let beep = Output::new(p.PB2, Level::Low, Speed::Low);
 
     // LCD: SPI3 (PB3=SCK, PB5=MOSI), DC=PB4, RST=PB6, CS=PD7, 背光=PB7
     let mut spi_cfg = SpiConfig::default();
@@ -739,13 +1458,62 @@ async fn main(sp: Spawner) {
     let spi = Spi::new_blocking_txonly(p.SPI3, p.PB3, p.PB5, spi_cfg);
     let mut lcd = Lcd::new(spi, p.PB4, p.PD7, p.PB6, p.PB7);
     lcd.init().await;
+    // lcd.init() 结束时会清成白屏; 立刻切黑并显示启动提示, 后续初始化/联网期间不再白屏
+    lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
+    lcd.show_string(12, 110, "Initializing...", COLOR_CYAN, COLOR_BLACK);
     defmt::info!("LCD init done");
 
     // ICM20608 I2C bit-bang: PC0=SCL, PC1=SDA (AD0 板上接地 -> 0x68)
-    let mut imu = Icm20608::new(BitI2c::new(p.PC0, p.PC1));
-    let id = imu.who_am_i();
-    let imu_ok = imu.init();
+    // I2C bit-bang: PC0/PC1 共享给 ICM20608 + AP3216C, PD6=SCL2 + PC1 给 AHT10
+    let mut i2c = BitI2c::new_dual(p.PC0, p.PD6, p.PC1);
+    let mut imu = Icm20608::new();
+    let id = imu.who_am_i(&mut i2c);
+    let imu_ok = imu.init(&mut i2c);
     defmt::info!("ICM20608 who_am_i = {=u8:#x}, init ok = {}", id.unwrap_or(0), imu_ok);
+
+    let mut aht = Aht10::new();
+    let aht_ok = aht.init(&mut i2c);
+    defmt::info!("AHT10 init ok={}", aht_ok);
+
+    let mut ap = Ap3216c::new();
+    let ap_ok = ap.init(&mut i2c);
+    defmt::info!("AP3216C init ok={}", ap_ok);
+
+    // 红外接收: PB1 = TIM3_CH4 (AF2) 输入捕获, NEC 38kHz 解码
+    let mut ir_pin = embassy_stm32::gpio::Flex::new(p.PB1);
+    ir_pin.set_as_af_unchecked(2, embassy_stm32::gpio::AfType::input(Pull::Up));
+    ir::init(embassy_stm32::timer::low_level::Timer::new(p.TIM3));
+    core::mem::forget(ir_pin);
+    defmt::info!("IR receiver init: PB1=TIM3_CH4 input capture");
+
+    // ADC1 内部通道: VREFINT + 内部温度传感器
+    let mut adc = Adc::new(p.ADC1);
+    let mut vref_ch = adc.enable_vrefint();
+    let mut temp_ch = adc.enable_temperature();
+    cortex_m::asm::delay(10_000); // 内部参考/温度传感器稳定 >10us
+    let _ = (&mut vref_ch, &mut temp_ch);
+    let ts_cal1 = unsafe { core::ptr::read_volatile(0x1FFF_75A8 as *const u16) } as u32;
+    let ts_cal2 = unsafe { core::ptr::read_volatile(0x1FFF_75CA as *const u16) } as u32;
+    let vref_cal = unsafe { core::ptr::read_volatile(0x1FFF_75AA as *const u16) } as u32;
+    defmt::info!("ADC cal: vref_cal={} ts_cal1={} ts_cal2={}", vref_cal, ts_cal1, ts_cal2);
+
+    // DAC1 CH1 -> PA4 (DAC_OUT1)
+    let mut dac = DacChannel::new_blocking::<embassy_stm32::peripherals::DAC1, Ch1>(p.DAC1, p.PA4);
+    dac.set(Value::Bit12Right(0));
+    defmt::info!("ADC1 VREFINT/TEMP and DAC1 PA4 init");
+
+    // TIM4: 10kHz 计数, ARR=9999 -> 1Hz 更新中断 (实验8)
+    let mut tim4 = embassy_stm32::timer::low_level::Timer::new(p.TIM4);
+    tim4.set_counting_mode(embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp);
+    tim4.set_tick_freq(Hertz(10_000));
+    tim4.set_max_compare_value(2499u16); // 10kHz / 2500 = 4Hz 更新中断 (4 次 = 1Hz 计数)
+    tim4.enable_update_interrupt(true);
+    let _ = tim4.clear_update_interrupt();
+    tim4.start();
+    TIM4::unpend();
+    unsafe { TIM4::enable() };
+    core::mem::forget(tim4);
+    defmt::info!("TIM4 1Hz interrupt started");
 
     // 串口遥测: USART1 TX (PA9) -> ST-Link 虚拟串口 (/dev/ttyACM0), 115200 8N1
     let uart_cfg = UartConfig::default(); // baudrate = 115200
@@ -833,11 +1601,22 @@ async fn main(sp: Spawner) {
         defmt::info!("TF: no card detected at boot");
     }
 
+    // 应用 pandora.cfg 中的时区设置 (默认 UTC+8)
+    TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
+
+    // 在耗时的 WiFi 初始化/连接之前先绘制主界面, 避免长时间停留在白屏
+    let mut page: u8 = PAGE_IMU;
+    lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
+    draw_header(&mut lcd, page, &rtc_time);
+    draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+    draw_footer(&mut lcd, LED_ENABLED.load(Ordering::Relaxed));
+    defmt::info!("UI initial frame drawn");
+
     // AP6181 WiFi: PD1=WL_REG_ON 上电 (低->高), 然后 SDIO 枚举 + WICED 初始化
     let mut wifi_reg_on = Output::new(p.PD1, Level::Low, Speed::Low);
-    Timer::after(Duration::from_millis(2)).await;
+    Timer::after(Duration::from_millis(1000)).await;
     wifi_reg_on.set_high();
-    Timer::after(Duration::from_millis(20)).await;
+    Timer::after(Duration::from_millis(500)).await;
 
     wiced::init_heap();
     let sdmmc = SDMMC_CELL.init(Sdmmc::new_4bit(
@@ -937,10 +1716,7 @@ async fn main(sp: Spawner) {
             if joined {
                 WIFI_STATE.store(WIFI_ST_JOINED, Ordering::Relaxed);
                 if have_wifi_mac {
-                    let seed = u64::from_le_bytes([
-                        wifi_mac[0], wifi_mac[1], wifi_mac[2], wifi_mac[3],
-                        wifi_mac[4], wifi_mac[5], 0x5a, 0xa5,
-                    ]);
+                    let seed = rng_seed;
                     net_stack = Some(net::NetStack::new(
                         wifi_mac,
                         node_cfg.server_host_str(),
@@ -960,59 +1736,154 @@ async fn main(sp: Spawner) {
         WIFI_LAST_ERR.store(wr, Ordering::Relaxed);
     }
 
-    // 按键: KEY0=PD10 (下一页), KEY1=PD9 (RGB 灯开关), KEY2=PD8 (上一页)
-    let key0 = Input::new(p.PD10, Pull::Up);
-    let key1 = Input::new(p.PD9, Pull::Up);
-    let key2 = Input::new(p.PD8, Pull::Up);
-    let mut prev_k0 = false;
-    let mut prev_k1 = false;
-    let mut prev_k2 = false;
-    let mut page: u8 = PAGE_IMU;
+    // 按键: KEY0=PD10 (下一页), KEY1=PD9 (RGB 灯开关), KEY2=PD8 (上一页), 使用 EXTI 中断
+    let key0 = ExtiInput::new(p.PD10, p.EXTI10, Pull::Up, KeyIrqs);
+    let key1 = ExtiInput::new(p.PD9, p.EXTI9, Pull::Up, KeyIrqs);
+    let key2 = ExtiInput::new(p.PD8, p.EXTI8, Pull::Up, KeyIrqs);
 
-    // 界面初始绘制
-    lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
-    draw_header(&mut lcd, page);
-    draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
-    draw_footer(&mut lcd, LED_ENABLED.load(Ordering::Relaxed));
+    // 看门狗在启动/网络初始化完成后启动: IWDG 5s, WWDG 20ms(窗口 2ms), 独立任务 5ms 喂狗
+    let mut iwdg = IndependentWatchdog::new(p.IWDG, 5_000_000);
+    iwdg.unleash();
+    let wwdg = WindowWatchdog::new(p.WWDG, 25_000, 0);
+    WWDG_ACTIVE.store(true, Ordering::Relaxed);
+    defmt::info!("WDT: IWDG started (5s), WWDG started (25ms)");
 
-    // LED 走马灯任务
-    sp.spawn(led_chase(red, green, blue).unwrap());
+    // WK_UP(PC13) 上升沿 EXTI 唤醒任务 + EXTI 按键任务 + WWDG 喂狗任务
+    let wkup = ExtiInput::new(p.PC13, p.EXTI13, Pull::Down, KeyIrqs);
+    sp.spawn(wkup_task(wkup).unwrap());
+    sp.spawn(key_exti_task(key0, 1).unwrap());
+    sp.spawn(key_exti_task(key1, 2).unwrap());
+    sp.spawn(key_exti_task(key2, 4).unwrap());
+    sp.spawn(wwdg_task(wwdg).unwrap());
+    sp.spawn(beep_task(beep).unwrap());
 
     const VALUE_X: u16 = 136;
+
+    // 启动/联网等待阶段结束, RGB 改由主循环控制
+    BOOT_LED_ACTIVE.store(false, Ordering::Relaxed);
+    red.set_high();
+    green.set_high();
+    blue.set_high();
 
     // 主循环: 按键扫描 + 周期读取 IMU 刷新屏幕/遥测 + TF 卡热插拔检测
     let mut loops: u32 = 0;
     let mut sd_miss: u8 = 0;
+    let mut last_rtc_sec: u8 = 0xFF;
+    let mut tick: u32 = 0;
+    let mut aht_wait_ticks: u8 = 0;
+    let mut last_activity = Instant::now();
+    let mut last_wkup: u32 = 0;
+    let mut wake_suppress: u8 = 0;
     loop {
-        // 按键扫描 (每 100ms 采样一次, 下降沿触发, 天然消抖)
-        let k0 = key0.is_low();
-        let k1 = key1.is_low();
-        let k2 = key2.is_low();
+        // 喂独立看门狗
+        iwdg.pet();
+
+        // 每秒刷新标题栏时间
+        if let Ok(dt) = rtc_time.now() {
+            if dt.second() != last_rtc_sec {
+                last_rtc_sec = dt.second();
+                show_header_time(&mut lcd, &rtc_time);
+            }
+        }
+
+        // 读取 EXTI 按键事件 (key_task 已做 30ms 消抖)
+        let mut kev = KEY_EVENTS.swap(0, Ordering::Relaxed);
+        if wake_suppress > 0 {
+            wake_suppress -= 1;
+            kev = 0;
+        }
+        let mut activity = kev != 0;
+        let wk = WKUP_COUNT.load(Ordering::Relaxed);
+        if wk != last_wkup {
+            last_wkup = wk;
+            activity = true;
+        }
         let mut page_changed = false;
         let mut led_changed = false;
-
-        if k0 && !prev_k0 {
-            page = (page + 1) % PAGE_COUNT;
-            page_changed = true;
+        if kev & 1 != 0 {
+            let target = (page + 1) % PAGE_COUNT;
+            request_page(&mut page, &mut page_changed, target);
         }
-        if k2 && !prev_k2 {
-            page = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
-            page_changed = true;
+        if kev & 4 != 0 {
+            let target = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
+            request_page(&mut page, &mut page_changed, target);
         }
-        if k1 && !prev_k1 {
+        if kev & 2 != 0 {
             let now = !LED_ENABLED.load(Ordering::Relaxed);
             LED_ENABLED.store(now, Ordering::Relaxed);
             led_changed = true;
         }
-        prev_k0 = k0;
-        prev_k1 = k1;
-        prev_k2 = k2;
+
+        // 红外遥控按键映射
+        if let Some(ev) = ir::scan() {
+            activity = true;
+            defmt::info!(
+                "IR key={=u8} (0x{=u8:02X}) nec_cmd=0x{=u8:02X} addr=0x{=u8:02X} sym={} rep={}",
+                ev.key,
+                ev.key,
+                ev.nec_cmd,
+                ev.addr,
+                ev.symbol,
+                ev.repeat
+            );
+            if ev.repeat == 0 {
+            match ev.key {
+                162 => {
+                    // POWER: RGB 灯开关
+                    let now = !LED_ENABLED.load(Ordering::Relaxed);
+                    LED_ENABLED.store(now, Ordering::Relaxed);
+                    led_changed = true;
+                }
+                98 | 34 | 224 => {
+                    // UP / LEFT / VOL-: 上一页
+                    let target = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
+                    request_page(&mut page, &mut page_changed, target);
+                }
+                168 | 194 | 144 => {
+                    // DOWN / RIGHT / VOL+: 下一页
+                    let target = (page + 1) % PAGE_COUNT;
+                    request_page(&mut page, &mut page_changed, target);
+                }
+                2 => {
+                    // PLAY: 仅在蜂鸣器页触发短响 120ms; 其他页回到 IMU 页
+                    if page == PAGE_BUZZ {
+                        if !BEEPING.swap(true, Ordering::Relaxed) {
+                            BEEP_SIGNAL.signal(());
+                            defmt::info!("BEEP: 120ms trigger (page 6 PLAY)");
+                        }
+                    } else {
+                        request_page(&mut page, &mut page_changed, PAGE_IMU);
+                    }
+                }
+                226 | 82 | 104 => {
+                    // ALIENTEK / DELETE / 1: 回 IMU 页
+                    request_page(&mut page, &mut page_changed, PAGE_IMU);
+                }
+                152 => {
+                    request_page(&mut page, &mut page_changed, PAGE_SYS);
+                }
+                176 => {
+                    request_page(&mut page, &mut page_changed, PAGE_NET);
+                }
+                48 => {
+                    request_page(&mut page, &mut page_changed, PAGE_DIAG);
+                }
+                24 => {
+                    request_page(&mut page, &mut page_changed, PAGE_IR);
+                }
+                122 => {
+                    // 6: 蜂鸣器页
+                    request_page(&mut page, &mut page_changed, PAGE_BUZZ);
+                }
+                _ => {}
+            }
+            }
+        }
 
         if page_changed {
             defmt::info!("page -> {}/{}", page + 1, PAGE_COUNT);
-            draw_header(&mut lcd, page);
+            show_header_page(&mut lcd, page);
             draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
-            draw_footer(&mut lcd, LED_ENABLED.load(Ordering::Relaxed));
         }
         if led_changed {
             let on = LED_ENABLED.load(Ordering::Relaxed);
@@ -1023,7 +1894,70 @@ async fn main(sp: Spawner) {
             }
         }
 
-        if let Some(d) = imu.read_all() {
+        tick = tick.wrapping_add(1);
+        // 传感器/RNG 周期采样
+        if aht_ok {
+            if aht_wait_ticks > 0 {
+                aht_wait_ticks -= 1;
+                if aht_wait_ticks == 0 {
+                    if let Some((t, h)) = aht.read(&mut i2c) {
+                        if (-400..=850).contains(&t) && h <= 1000 {
+                            AHT_TEMP_TENTHS.store(t, Ordering::Relaxed);
+                            AHT_HUM_TENTHS.store(h, Ordering::Relaxed);
+                            AHT_VALID.store(true, Ordering::Relaxed);
+                            defmt::info!("AHT10: t={} hum={}", t, h);
+                        }
+                    }
+                }
+            } else if tick % 40 == 1 {
+                if aht.trigger(&mut i2c) {
+                    aht_wait_ticks = 6; // 6 * 50ms = 约 300ms 后读取
+                }
+            }
+        }
+        if ap_ok && tick % 10 == 0 {
+            if let Some(d) = ap.read(&mut i2c) {
+                AP_IR.store(d.ir as u32, Ordering::Relaxed);
+                AP_PS.store(d.ps as u32, Ordering::Relaxed);
+                AP_ALS.store(d.als as u32, Ordering::Relaxed);
+                AP_VALID.store(true, Ordering::Relaxed);
+                defmt::info!("AP3216C: ir={} ps={} als={}", d.ir, d.ps, d.als);
+            }
+        }
+        if tick % 20 == 0 {
+            RNG_LAST.store(rng.next_u32(), Ordering::Relaxed);
+            let vref_raw = adc.blocking_read(&mut vref_ch, SampleTime::CYCLES640_5) as u32;
+            let temp_raw = adc.blocking_read(&mut temp_ch, SampleTime::CYCLES640_5) as u32;
+            ADC_VREF_RAW.store(vref_raw, Ordering::Relaxed);
+            ADC_TEMP_RAW.store(temp_raw, Ordering::Relaxed);
+            let ts_scaled = if vref_raw > 0 {
+                temp_raw * vref_cal / vref_raw
+            } else {
+                0
+            };
+            let temp_tenths = if ts_cal2 > ts_cal1 {
+                300 + ((ts_scaled as i32 - ts_cal1 as i32) * 800)
+                    / (ts_cal2 as i32 - ts_cal1 as i32)
+            } else {
+                0
+            };
+            ADC_TEMP_TENTHS.store(temp_tenths, Ordering::Relaxed);
+            let dv = (DAC_LAST.load(Ordering::Relaxed) + 256) & 0xFFF;
+            dac.set(Value::Bit12Right(dv as u16));
+            DAC_LAST.store(dv, Ordering::Relaxed);
+            defmt::info!(
+                "ADC: vref_raw={} temp_raw={} temp_tenths={} DAC={} TIM4_ticks={}",
+                vref_raw,
+                temp_raw,
+                temp_tenths,
+                dv,
+                TIM4_TICKS.load(Ordering::Relaxed)
+            );
+        }
+
+        // IMU 读取/遥测保持约 100ms 周期 (主循环 50ms, 每 2 轮一次; 翻页时立即刷新)
+        if tick % 2 == 0 || page_changed {
+        if let Some(d) = imu.read_all(&mut i2c) {
             if page == PAGE_IMU {
                 show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7}", d.accel_x));
                 show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7}", d.accel_y));
@@ -1068,8 +2002,41 @@ async fn main(sp: Spawner) {
                 d.gyro_z
             );
         }
+        }
         if let Some(net) = net_stack.as_deref_mut() {
             net.poll();
+            if let Some(epoch) = net.take_time_sync() {
+                let cur_sec = rtc_time.now().ok().map(|dt| datetime_to_unix(&dt));
+                let need_set = cur_sec.map_or(true, |c| (c - epoch).abs() >= 2);
+                if need_set {
+                    if let Some(utc_dt) = unix_to_datetime(epoch) {
+                        match rtc.set_datetime(utc_dt) {
+                            Ok(()) => {
+                                let tz = TZ_OFFSET_HOURS.load(Ordering::Relaxed);
+                                if let Some(local) = unix_to_datetime(epoch + tz as i64 * 3600) {
+                                    let tz_sign = if tz >= 0 { "+" } else { "-" };
+                                    let tz_abs = if tz >= 0 { tz } else { -tz };
+                                    defmt::info!(
+                                        "RTC synced by desktop: UTC {} -> local {:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC{}{}",
+                                        epoch,
+                                        local.year(),
+                                        local.month(),
+                                        local.day(),
+                                        local.hour(),
+                                        local.minute(),
+                                        local.second(),
+                                        tz_sign,
+                                        tz_abs
+                                    );
+                                }
+                                last_rtc_sec = 0xFF;
+                                show_header_time(&mut lcd, &rtc_time);
+                            }
+                            Err(_) => defmt::warn!("RTC sync: set_datetime failed"),
+                        }
+                    }
+                }
+            }
             let connected = net.is_tcp_connected();
             let st = WIFI_STATE.load(Ordering::Relaxed);
             if connected && st != WIFI_ST_TCP {
@@ -1105,13 +2072,20 @@ async fn main(sp: Spawner) {
             }
             NET_TX_COUNT.store(net.tx_frames, Ordering::Relaxed);
         }
-        if page == PAGE_NET {
-            update_net_dynamic(&mut lcd);
+        // 翻页时 draw_page 已经绘制过动态内容; 其余约每 2 轮 (100ms) 刷新一次
+        if !page_changed && tick % 2 == 0 {
+            if page == PAGE_NET {
+                update_net_dynamic(&mut lcd);
+            } else if page == PAGE_DIAG {
+                update_diag_dynamic(&mut lcd);
+            } else if page == PAGE_IR {
+                update_ir_dynamic(&mut lcd);
+            }
         }
 
         // TF 卡热插拔检测: 本板卡座没有 CD 引脚，靠 SPI 轮询 (约每 500ms)
         loops = loops.wrapping_add(1);
-        if loops % 5 == 0 {
+        if loops % 10 == 0 {
             if sd.initialized() {
                 if sd.is_card_present() {
                     sd_miss = 0;
@@ -1126,52 +2100,111 @@ async fn main(sp: Spawner) {
                         info.cfg_ok = false;
                         info.fw_status = FW_UNKNOWN;
                         node_cfg = NodeConfig::new();
+                        TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                         defmt::warn!("TF card removed");
                         refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
                     }
                 }
-            } else if loops % 10 == 0 && sd.init() {
+            } else if loops % 20 == 0 && sd.init() {
                 defmt::info!("TF card inserted");
                 handle_sd_mounted(&mut sd, &mut flash, &mut info, &mut node_cfg);
+                TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                 refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                show_header_time(&mut lcd, &rtc_time);
             }
         }
-        Timer::after(Duration::from_millis(100)).await;
+
+        // 正常模式 RGB 走马灯 (主循环驱动, 每 ~200ms 换色)
+        if LED_ENABLED.load(Ordering::Relaxed) {
+            let c = (tick / 4) % 3;
+            if c == 0 {
+                red.set_low();
+                green.set_high();
+                blue.set_high();
+            } else if c == 1 {
+                red.set_high();
+                green.set_low();
+                blue.set_high();
+            } else {
+                red.set_high();
+                green.set_high();
+                blue.set_low();
+            }
+        } else {
+            red.set_high();
+            green.set_high();
+            blue.set_high();
+        }
+
+        // 无操作超时进入待机 (Stop2): 关背光, 降 RGB 频率, 任意键/WK_UP/遥控 POWER 唤醒
+        if activity {
+            last_activity = Instant::now();
+        } else if last_activity.elapsed() >= Duration::from_secs(node_cfg.standby_sec.max(5) as u64) {
+            defmt::info!(
+                "STANDBY: idle {}s, backlight off, enter Stop2 (RTC 2s slow RGB)",
+                node_cfg.standby_sec
+            );
+            lcd.set_backlight(false);
+            let reason = standby_loop(&mut red, &mut green, &mut blue);
+            lcd.set_backlight(true);
+            last_activity = Instant::now();
+            // 唤醒后刷新界面并丢弃唤醒瞬间的按键动作
+            last_rtc_sec = 0xFF;
+            draw_header(&mut lcd, page, &rtc_time);
+            draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+            draw_footer(&mut lcd, LED_ENABLED.load(Ordering::Relaxed));
+            wake_suppress = 2;
+            let _ = KEY_EVENTS.swap(0, Ordering::Relaxed);
+            defmt::info!(
+                "STANDBY wake: reason=0x{:02X} (1=K0 2=K1 4=K2 8=WK_UP 10=IR_POWER)",
+                reason
+            );
+        }
+
+        Timer::after(Duration::from_millis(50)).await;
     }
 }
 
 /// ESP8266 网络任务: 连 WiFi -> 连桌面端 TCP -> 逐帧转发 IMU 数据
-#[embassy_executor::task]
-async fn led_chase(mut red: Output<'static>, mut green: Output<'static>, mut blue: Output<'static>) {
-    // RGB 共阳极: 低电平点亮, 高电平熄灭
+#[embassy_executor::task(pool_size = 3)]
+async fn key_exti_task(mut key: ExtiInput<'static, Async>, bit: u8) {
     loop {
-        if !LED_ENABLED.load(Ordering::Relaxed) {
-            red.set_high();
-            green.set_high();
-            blue.set_high();
-            Timer::after(Duration::from_millis(50)).await;
-            continue;
+        key.wait_for_falling_edge().await;
+        Timer::after(Duration::from_millis(30)).await;
+        if key.is_low() {
+            KEY_EVENTS.fetch_or(bit, Ordering::Relaxed);
         }
-        // 红灯
-        red.set_low();
-        green.set_high();
-        blue.set_high();
-        Timer::after(Duration::from_millis(150)).await;
-        if !LED_ENABLED.load(Ordering::Relaxed) {
-            continue;
+    }
+}
+
+#[embassy_executor::task]
+async fn wwdg_task(mut wdg: WindowWatchdog<'static, embassy_stm32::peripherals::WWDG>) {
+    loop {
+        Timer::after(Duration::from_millis(8)).await;
+        wdg.pet();
+    }
+}
+
+#[embassy_executor::task]
+async fn beep_task(mut beep: Output<'static>) {
+    loop {
+        BEEP_SIGNAL.wait().await;
+        BEEP_SIGNAL.reset();
+        beep.set_high();
+        Timer::after(Duration::from_millis(120)).await;
+        beep.set_low();
+        BEEPING.store(false, Ordering::Release);
+    }
+}
+
+#[embassy_executor::task]
+async fn wkup_task(mut wk: ExtiInput<'static, Async>) {
+    // WK_UP = PC13, 高电平有效; 也作为待机唤醒源
+    loop {
+        wk.wait_for_rising_edge().await;
+        Timer::after(Duration::from_millis(30)).await;
+        if wk.is_high() {
+            WKUP_COUNT.fetch_add(1, Ordering::Relaxed);
         }
-        // 绿灯
-        red.set_high();
-        green.set_low();
-        blue.set_high();
-        Timer::after(Duration::from_millis(150)).await;
-        if !LED_ENABLED.load(Ordering::Relaxed) {
-            continue;
-        }
-        // 蓝灯
-        red.set_high();
-        green.set_high();
-        blue.set_low();
-        Timer::after(Duration::from_millis(150)).await;
     }
 }

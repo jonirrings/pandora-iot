@@ -1,9 +1,9 @@
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::Assets;
 use gpui_kit::*;
@@ -202,7 +202,23 @@ fn handle_tcp_client(state: &Arc<Mutex<ChannelState>>, mut stream: TcpStream) {
     }
     let mut acc: Vec<u8> = Vec::new();
     let mut buf = [0u8; 256];
+    let mut last_time_sync: Option<Instant> = None;
     loop {
+        // 连接建立后立即同步一次 UTC 时间, 之后每 10s 刷新; 固件用 $TIME,<unix_utc> 设置 RTC
+        if last_time_sync.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Err(e) = stream.write_all(format!("$TIME,{}\n", secs).as_bytes()) {
+                let mut ch = state.lock().unwrap();
+                ch.connected = false;
+                ch.source = format!("监听 0.0.0.0:{}", TCP_PORT);
+                ch.note = Some(format!("连接 {} 写时间同步失败: {}", peer, e));
+                break;
+            }
+            last_time_sync = Some(Instant::now());
+        }
         match stream.read(&mut buf) {
             Ok(0) => {
                 let mut ch = state.lock().unwrap();

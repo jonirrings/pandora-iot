@@ -121,6 +121,15 @@ impl Lcd {
         lcd_delay();
     }
 
+    /// 背光开关 (PB7: 高电平亮)
+    pub fn set_backlight(&mut self, on: bool) {
+        if on {
+            self.bl.set_high();
+        } else {
+            self.bl.set_low();
+        }
+    }
+
     /// 设置GRAM窗口 (列地址 0x2A, 页地址 0x2B)
     fn set_window(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
         self.write_cmd(0x2A);
@@ -154,6 +163,8 @@ impl Lcd {
             let _ = self.spi.blocking_write(&bytes[..idx]);
         }
         lcd_delay();
+        // LCD 整屏刷新是阻塞的, 顺手喂 WWDG, 避免按键翻页时触发看门狗复位
+        crate::wwdg_pet();
     }
 
     /// 填充矩形 (分块写入, 避免大缓冲区)

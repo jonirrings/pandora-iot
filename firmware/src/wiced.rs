@@ -165,6 +165,7 @@ pub fn pump() {
     unsafe {
         wwd_thread_poll_all();
     }
+    crate::wwdg_pet();
     IN_PUMP.store(false, Ordering::Release);
 }
 

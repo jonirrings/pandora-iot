@@ -18,6 +18,8 @@ pandora.cfg 字段:
                                 (旧字段 server_ip 仍兼容)
 - server_port                   TCP 端口，如 9000
 - dns_server (可选)             手动指定 DNS 服务器 IP；不填则使用 DHCP 下发的 DNS
+- standby_sec (可选)            无操作自动进入待机的秒数，5..3600，默认 20
+- tz_offset (可选)             显示时区偏移小时，-12..14，默认 8 (UTC+8，也可写 UTC+8)
 
 网络行为:
 - IPv4: DHCPv4 自动获取地址/网关/DNS
@@ -25,6 +27,16 @@ pandora.cfg 字段:
 - 域名目标: 优先查询 AAAA 并尝试 IPv6 TCP；无 AAAA 时自动回退 A (IPv4)
 - 目标为 IPv4/IPv6 字面量时跳过 DNS
 - 屏幕第 3 页显示 WiFi/State/SSID/Host/Port/Target/IPv4/IPv6/MAC/TX
+
+时间与同步:
+- RTC 使用板载 LSE 32.768kHz 晶振走时，内部保存 UTC，跨复位/待机保持
+- 标题栏显示本地时间 + 时区标记 (如 UTC+8)；时区由 pandora.cfg 的 tz_offset 决定，默认 +8
+- 桌面端 pandora-desktop 连上 TCP 后会立即/定期发送 $TIME,<unix_utc> 校准 RTC（需重新编译并重启桌面端）
+
+待机与蜂鸣器:
+- 无操作 standby_sec 秒后关闭屏幕背光并进入 STOP2 低功耗待机，RGB 改为每 2s 短闪 15ms
+- 任意 KEY0/KEY1/KEY2、WK_UP 或遥控器 POWER 键唤醒并恢复背光
+- 蜂鸣器默认不响；进入第 6 页 (KEY0/KEY2 翻页或遥控器数字 6) 后按遥控器 PLAY 键短响 120ms
 
 固件启动或运行中插入 TF 卡时会自动读取 pandora.cfg，并比较/刷写
 wifi_image_1.0.rbl 到 W25Q128 的 0x180000 分区。

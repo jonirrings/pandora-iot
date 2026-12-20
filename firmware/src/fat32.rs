@@ -352,6 +352,7 @@ impl Fat32 {
                 if !sd.read_block(base + sec_i, &mut sec) {
                     return None;
                 }
+                crate::wwdg_pet();
                 let n = (want - filled).min(512);
                 buf[filled..filled + n].copy_from_slice(&sec[..n]);
                 filled += n;
@@ -395,6 +396,7 @@ impl Fat32 {
                 if !sd.read_block(base + sec_i, &mut sec) {
                     return false;
                 }
+                crate::wwdg_pet();
                 let chunk_len = (file.size - pos).min(512) as usize;
                 let sec_end = pos.saturating_add(chunk_len as u32);
                 if sec_end > skip {
