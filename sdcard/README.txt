@@ -28,10 +28,15 @@ pandora.cfg 字段:
 - 目标为 IPv4/IPv6 字面量时跳过 DNS
 - 屏幕第 3 页显示 WiFi/State/SSID/Host/Port/Target/IPv4/IPv6/MAC/TX
 
+USB OTG U 盘模式:
+- 将 Micro USB 线插到板载 USB_OTG 口 (PA11/PA12)，电脑会出现 "TF Card MSC" U 盘
+- 电脑可直接读写/格式化 TF 卡 (固件只提供底层扇区读写，不直接写 FAT)
+- 在电脑上安全弹出后再拔卡；TF 卡作为 USB 设备共享，连接期间自动待机不会进入
+
 时间与同步:
 - RTC 使用板载 LSE 32.768kHz 晶振走时，内部保存 UTC，跨复位/待机保持
 - 标题栏显示本地时间 + 时区标记 (如 UTC+8)；时区由 pandora.cfg 的 tz_offset 决定，默认 +8
-- 桌面端 pandora-desktop 连上 TCP 后会立即/定期发送 $TIME,<unix_utc> 校准 RTC（需重新编译并重启桌面端）
+- 桌面端 pandora-desktop 连上 TCP 后会立即并每 10s 发送 $TIME,<unix_utc> 校准 RTC
 
 待机与蜂鸣器:
 - 无操作 standby_sec 秒后关闭屏幕背光并进入 STOP2 低功耗待机，RGB 改为每 2s 短闪 15ms

@@ -3,12 +3,13 @@
 
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
-use embassy_executor::Spawner;
+use embassy_executor::{InterruptExecutor, Spawner};
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::dac::{Ch1, DacChannel, Value};
 use embassy_stm32::exti::ExtiInput;
+use embassy_stm32::interrupt::Priority;
 use embassy_stm32::interrupt::typelevel::{
-    Handler, Interrupt, EXTI1, EXTI9_5, EXTI15_10, RTC_WKUP, TIM2, TIM4,
+    Handler, Interrupt, EXTI1, EXTI9_5, EXTI15_10, RTC_WKUP, TIM2, TIM4, TIM7,
 };
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::mode::Async;
@@ -25,6 +26,7 @@ use embassy_stm32::spi::{Config as SpiConfig, Spi};
 use embassy_stm32::time::Hertz;
 use embassy_stm32::usart::{Config as UartConfig, UartTx};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 
@@ -39,6 +41,7 @@ mod ir;
 mod lcd;
 mod net;
 mod sd_card;
+mod usb_msc;
 mod w25q128;
 mod wiced;
 
@@ -52,6 +55,39 @@ embassy_stm32::bind_interrupts!(struct ApSdIrqs {
     SDMMC1 => embassy_stm32::sdmmc::InterruptHandler<embassy_stm32::peripherals::SDMMC1>;
     DMA2_CHANNEL4 => embassy_stm32::dma::InterruptHandler<embassy_stm32::peripherals::DMA2_CH4>;
 });
+
+// USB OTG FS (PA11=DM, PA12=DP) 中断
+embassy_stm32::bind_interrupts!(struct UsbIrqs {
+    OTG_FS => embassy_stm32::usb::InterruptHandler<embassy_stm32::peripherals::USB_OTG_FS>;
+});
+
+// USB 协议栈与 MSC 任务放到高优先级中断执行器 (借用未使用的 TIM7 向量作软件中断),
+// 避免主循环的 LCD/传感器/UART 阻塞操作拖慢 USB Bulk 传输。
+static USB_EXECUTOR: InterruptExecutor = InterruptExecutor::new();
+struct UsbExecHandler;
+impl Handler<TIM7> for UsbExecHandler {
+    unsafe fn on_interrupt() {
+        unsafe { USB_EXECUTOR.on_interrupt() };
+    }
+}
+embassy_stm32::bind_interrupts!(struct UsbExecIrqs {
+    TIM7 => UsbExecHandler;
+});
+
+type UsbDriver = embassy_stm32::usb::Driver<'static, embassy_stm32::peripherals::USB_OTG_FS>;
+type UsbDevice = embassy_usb::UsbDevice<'static, UsbDriver>;
+type UsbEpIn = embassy_usb_synopsys_otg::Endpoint<'static, embassy_usb_synopsys_otg::In>;
+type UsbEpOut = embassy_usb_synopsys_otg::Endpoint<'static, embassy_usb_synopsys_otg::Out>;
+type SdMutex = Mutex<CriticalSectionRawMutex, SdCard>;
+
+static SD_CARD_CELL: StaticCell<SdMutex> = StaticCell::new();
+static USB_EP_OUT_BUF: StaticCell<[u8; 256]> = StaticCell::new();
+static USB_CFG_DESC_BUF: StaticCell<[u8; 128]> = StaticCell::new();
+static USB_BOS_DESC_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+static USB_MSOS_DESC_BUF: StaticCell<[u8; 32]> = StaticCell::new();
+static USB_CONTROL_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+static USB_MSC_CTRL: StaticCell<usb_msc::Control> = StaticCell::new();
+static BOOT_RESET_FLAGS: AtomicU32 = AtomicU32::new(0);
 
 // 按键 EXTI: KEY0=PD10(EXTI10), KEY1=PD9(EXTI9), KEY2=PD8(EXTI8)
 embassy_stm32::bind_interrupts!(struct KeyIrqs {
@@ -293,6 +329,10 @@ fn restore_clocks_after_stop() {
         RCC.cr().modify(|w| w.set_pllon(false));
     }
     while RCC.cr().read().pllrdy() {}
+    if RCC.cr().read().pllsai1on() {
+        RCC.cr().modify(|w| w.set_pllsai1on(false));
+    }
+    while RCC.cr().read().pllsai1rdy() {}
     if RCC.cfgr().read().sw() != Sw::HSI {
         RCC.cfgr().modify(|w| w.set_sw(Sw::HSI));
         while RCC.cfgr().read().sws() != Sw::HSI {}
@@ -307,12 +347,20 @@ fn restore_clocks_after_stop() {
         w.set_pllren(true);
         w.set_pllr(Pllr::DIV2);
     });
+    // PLLSAI1 与 PLL1 共用输入 HSI16/4=4MHz: 4MHz * 48 / 4 = 48MHz 给 USB/SDMMC
+    RCC.pllsai1cfgr().write(|w| {
+        w.set_plln(Plln::MUL48);
+        w.set_pllq(Pllq::DIV4);
+        w.set_pllqen(true);
+    });
     RCC.cr().modify(|w| w.set_pllon(true));
+    RCC.cr().modify(|w| w.set_pllsai1on(true));
     while !RCC.cr().read().pllrdy() {}
+    while !RCC.cr().read().pllsai1rdy() {}
     RCC.cfgr().modify(|w| w.set_sw(Sw::PLL1_R));
     while RCC.cfgr().read().sws() != Sw::PLL1_R {}
     RCC.ccipr().modify(|w| {
-        w.set_clk48sel(Clk48sel::PLL1_Q);
+        w.set_clk48sel(Clk48sel::PLLSAI1_Q);
         w.set_adcsel(Adcsel::SYS);
     });
 }
@@ -466,6 +514,8 @@ pub(crate) fn wwdg_pet() {
             cr.set_t(125); // timeout=25ms, prescaler x8 -> T=0x7D
             cr.set_wdga(true);
         });
+        // 阻塞等待 (如 TF 卡写编程/USB MSC 访问) 期间一并喂 IWDG
+        iwdg_pet_hw();
     }
 }
 
@@ -1391,6 +1441,26 @@ fn refresh_sd_ui(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_
 
 #[embassy_executor::main]
 async fn main(sp: Spawner) {
+    {
+        let csr = embassy_stm32::pac::RCC.csr().read();
+        let flags = (csr.pinrstf() as u32)
+            | ((csr.borrstf() as u32) << 1)
+            | ((csr.sftrstf() as u32) << 2)
+            | ((csr.iwdgrstf() as u32) << 3)
+            | ((csr.wwdgrstf() as u32) << 4)
+            | ((csr.lpwrrstf() as u32) << 5);
+        BOOT_RESET_FLAGS.store(flags, Ordering::Relaxed);
+        defmt::info!(
+            "RESET flags: pin={} bor={} sft={} iwdg={} wwdg={} lpwrrst={}",
+            csr.pinrstf(),
+            csr.borrstf(),
+            csr.sftrstf(),
+            csr.iwdgrstf(),
+            csr.wwdgrstf(),
+            csr.lpwrrstf()
+        );
+        embassy_stm32::pac::RCC.csr().modify(|w| w.set_rmvf(true));
+    }
     defmt::info!("Pandora IoT firmware booting");
 
     // 时钟: 板载 8MHz 晶振 -> PLL(8MHz/1*20/2) -> 80MHz SYSCLK
@@ -1410,10 +1480,19 @@ async fn main(sp: Spawner) {
             divr: Some(PllRDiv::DIV2),
         }),
         ls: LsConfig::default_lse(), // LSE 32.768kHz 供 RTC
+        // PLLSAI1: 输入 HSE 8MHz / PLLM 1 * 24 = 192MHz, Q=/4 -> 48MHz 供 USB/SDMMC/RNG
+        pllsai1: Some(Pll {
+            source: PllSource::HSE,
+            prediv: PllPreDiv::DIV1,
+            mul: PllMul::MUL24,
+            divp: None,
+            divq: Some(PllQDiv::DIV4),
+            divr: None,
+        }),
         ..RccConfig::new()
     };
-    // SDMMC1 内核时钟选择 PLL1_Q (40MHz); 本芯片 embassy 未支持 HSI48/CRS
-    config.rcc.mux.clk48sel = embassy_stm32::rcc::mux::Clk48sel::PLL1_Q;
+    // USB OTG FS/SDMMC/RNG 的 48MHz 时钟选择 PLLSAI1_Q
+    config.rcc.mux.clk48sel = embassy_stm32::rcc::mux::Clk48sel::PLLSAI1_Q;
     // ADC 内核时钟选择 SYSCLK (80MHz, ADC 内部再分频)
     config.rcc.mux.adcsel = embassy_stm32::rcc::mux::Adcsel::SYS;
     let p = embassy_stm32::init(config);
@@ -1502,7 +1581,7 @@ async fn main(sp: Spawner) {
     dac.set(Value::Bit12Right(0));
     defmt::info!("ADC1 VREFINT/TEMP and DAC1 PA4 init");
 
-    // TIM4: 10kHz 计数, ARR=9999 -> 1Hz 更新中断 (实验8)
+    // TIM4: 10kHz 计数, ARR=2499 -> 4Hz 更新中断 (4 次累加 1Hz 计数; 实验8)
     let mut tim4 = embassy_stm32::timer::low_level::Timer::new(p.TIM4);
     tim4.set_counting_mode(embassy_stm32::timer::low_level::CountingMode::EdgeAlignedUp);
     tim4.set_tick_freq(Hertz(10_000));
@@ -1515,7 +1594,7 @@ async fn main(sp: Spawner) {
     core::mem::forget(tim4);
     defmt::info!("TIM4 1Hz interrupt started");
 
-    // 串口遥测: USART1 TX (PA9) -> ST-Link 虚拟串口 (/dev/ttyACM0), 115200 8N1
+    // 串口遥测: USART1 TX (PA9), 115200 8N1 -> USB-TTL (CH340 /dev/ttyUSB0) 或经 USART1 跳帽接 ST-Link VCP
     let uart_cfg = UartConfig::default(); // baudrate = 115200
     let mut uart = match UartTx::new_blocking(p.USART1, p.PA9, uart_cfg) {
         Ok(u) => u,
@@ -1527,6 +1606,24 @@ async fn main(sp: Spawner) {
         }
     };
     defmt::info!("USART1 telemetry ready at 115200");
+    {
+        let f = BOOT_RESET_FLAGS.load(Ordering::Relaxed);
+        let mut lb = LineBuf::new();
+        let _ = core::fmt::write(
+            &mut lb,
+            format_args!(
+                "$BOOT,flags={:#04X},pin={},bor={},sft={},iwdg={},wwdg={},lpwr={}\r\n",
+                f,
+                f & 1,
+                (f >> 1) & 1,
+                (f >> 2) & 1,
+                (f >> 3) & 1,
+                (f >> 4) & 1,
+                (f >> 5) & 1
+            ),
+        );
+        let _ = uart.blocking_write(lb.as_bytes());
+    }
 
     defmt::info!("WiFi: onboard AP6181 (BCM43362) on SDMMC1, WICED driver");
 
@@ -1600,6 +1697,8 @@ async fn main(sp: Spawner) {
     } else {
         defmt::info!("TF: no card detected at boot");
     }
+    // TF 卡由主循环热插拔检测和 USB MSC 任务共享
+    let sd_mutex: &'static SdMutex = SD_CARD_CELL.init(Mutex::new(sd));
 
     // 应用 pandora.cfg 中的时区设置 (默认 UTC+8)
     TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
@@ -1736,6 +1835,45 @@ async fn main(sp: Spawner) {
         WIFI_LAST_ERR.store(wr, Ordering::Relaxed);
     }
 
+    // USB OTG FS Mass Storage: 将 TF 卡作为 U 盘暴露给 PC (PA11=D-, PA12=D+)
+    {
+        let ep_out_buf = USB_EP_OUT_BUF.init([0u8; 256]);
+        let usb_driver = embassy_stm32::usb::Driver::new_fs(
+            p.USB_OTG_FS,
+            UsbIrqs,
+            p.PA12,
+            p.PA11,
+            ep_out_buf,
+            embassy_stm32::usb::Config::default(),
+        );
+        let mut usb_cfg = embassy_usb::Config::new(0x0483, 0x5720);
+        usb_cfg.manufacturer = Some("Pandora");
+        usb_cfg.product = Some("TF Card MSC");
+        usb_cfg.serial_number = Some("PANDORA-TF");
+        usb_cfg.composite_with_iads = false;
+        usb_cfg.device_class = 0x00;
+        usb_cfg.device_sub_class = 0x00;
+        usb_cfg.device_protocol = 0x00;
+        usb_cfg.self_powered = true;
+        usb_cfg.max_power = 100;
+        let cfg_desc = USB_CFG_DESC_BUF.init([0u8; 128]);
+        let bos_desc = USB_BOS_DESC_BUF.init([0u8; 64]);
+        let msos_desc = USB_MSOS_DESC_BUF.init([0u8; 32]);
+        let control_buf = USB_CONTROL_BUF.init([0u8; 64]);
+        let mut builder = embassy_usb::Builder::new(
+            usb_driver, usb_cfg, cfg_desc, bos_desc, msos_desc, control_buf,
+        );
+        let ctrl = USB_MSC_CTRL.init(usb_msc::Control);
+        let (usb_ep_out, usb_ep_in) = usb_msc::new_class(&mut builder, ctrl);
+        let usb_dev = builder.build();
+        defmt::info!("USB MSC ready: TF card as USB mass storage (OTG FS PA11/PA12)");
+        // USB 中断保持默认最高优先级, 软件执行器用较低优先级 P2
+        TIM7::set_priority(Priority::P2);
+        let usb_sp = USB_EXECUTOR.start(embassy_stm32::pac::Interrupt::TIM7);
+        usb_sp.spawn(usb_device_task(SendUsbDevice(usb_dev)).unwrap());
+        usb_sp.spawn(usb_msc_task(usb_ep_out, usb_ep_in, sd_mutex).unwrap());
+    }
+
     // 按键: KEY0=PD10 (下一页), KEY1=PD9 (RGB 灯开关), KEY2=PD8 (上一页), 使用 EXTI 中断
     let key0 = ExtiInput::new(p.PD10, p.EXTI10, Pull::Up, KeyIrqs);
     let key1 = ExtiInput::new(p.PD9, p.EXTI9, Pull::Up, KeyIrqs);
@@ -1774,9 +1912,22 @@ async fn main(sp: Spawner) {
     let mut last_activity = Instant::now();
     let mut last_wkup: u32 = 0;
     let mut wake_suppress: u8 = 0;
+    let mut last_usb_active = false;
     loop {
         // 喂独立看门狗
         iwdg.pet();
+
+        // USB MSC 连接状态变化输出到 USART1, 方便串口诊断
+        let usb_now = usb_msc::USB_ACTIVE.load(Ordering::Relaxed);
+        if usb_now != last_usb_active {
+            last_usb_active = usb_now;
+            let line: &[u8] = if usb_now {
+                b"$LOG,USB,active=1\r\n"
+            } else {
+                b"$LOG,USB,active=0\r\n"
+            };
+            let _ = uart.blocking_write(line);
+        }
 
         // 每秒刷新标题栏时间
         if let Ok(dt) = rtc_time.now() {
@@ -2084,30 +2235,42 @@ async fn main(sp: Spawner) {
         }
 
         // TF 卡热插拔检测: 本板卡座没有 CD 引脚，靠 SPI 轮询 (约每 500ms)
+        // USB MSC 活跃期间暂停轮询, 避免降速切 400kHz/抢 SD 锁拖慢 U 盘传输
         loops = loops.wrapping_add(1);
-        if loops % 10 == 0 {
-            if sd.initialized() {
-                if sd.is_card_present() {
-                    sd_miss = 0;
-                } else {
-                    sd_miss = sd_miss.saturating_add(1);
-                    if sd_miss >= 2 {
+        if loops % 10 == 0 && !usb_msc::USB_ACTIVE.load(Ordering::Relaxed) {
+            let mut removed = false;
+            let mut inserted = false;
+            {
+                let mut sd = sd_mutex.lock().await;
+                if sd.initialized() {
+                    if sd.is_card_present() {
                         sd_miss = 0;
-                        sd.invalidate();
-                        info.sd_ok = false;
-                        info.sd_type = 0;
-                        info.sd_sectors = 0;
-                        info.cfg_ok = false;
-                        info.fw_status = FW_UNKNOWN;
-                        node_cfg = NodeConfig::new();
-                        TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
-                        defmt::warn!("TF card removed");
-                        refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                    } else {
+                        sd_miss = sd_miss.saturating_add(1);
+                        if sd_miss >= 2 {
+                            sd_miss = 0;
+                            sd.invalidate();
+                            removed = true;
+                        }
                     }
+                } else if loops % 20 == 0 && sd.init() {
+                    inserted = true;
+                    defmt::info!("TF card inserted");
+                    handle_sd_mounted(&mut sd, &mut flash, &mut info, &mut node_cfg);
                 }
-            } else if loops % 20 == 0 && sd.init() {
-                defmt::info!("TF card inserted");
-                handle_sd_mounted(&mut sd, &mut flash, &mut info, &mut node_cfg);
+            }
+            if removed {
+                info.sd_ok = false;
+                info.sd_type = 0;
+                info.sd_sectors = 0;
+                info.cfg_ok = false;
+                info.fw_status = FW_UNKNOWN;
+                node_cfg = NodeConfig::new();
+                TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
+                defmt::warn!("TF card removed");
+                refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+            }
+            if inserted {
                 TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                 refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
                 show_header_time(&mut lcd, &rtc_time);
@@ -2136,8 +2299,9 @@ async fn main(sp: Spawner) {
             blue.set_high();
         }
 
-        // 无操作超时进入待机 (Stop2): 关背光, 降 RGB 频率, 任意键/WK_UP/遥控 POWER 唤醒
-        if activity {
+        // 无操作超时进入待机 (Stop2): USB MSC 连接期间保持运行
+        let usb_active = usb_msc::USB_ACTIVE.load(Ordering::Relaxed);
+        if activity || usb_active {
             last_activity = Instant::now();
         } else if last_activity.elapsed() >= Duration::from_secs(node_cfg.standby_sec.max(5) as u64) {
             defmt::info!(
@@ -2183,6 +2347,24 @@ async fn wwdg_task(mut wdg: WindowWatchdog<'static, embassy_stm32::peripherals::
         Timer::after(Duration::from_millis(8)).await;
         wdg.pet();
     }
+}
+
+/// UsbDevice 内部持有 `&mut dyn Handler`，embassy-usb 没有给该 trait object 加 Send 约束。
+/// 实际上 Control handler 只是空标记，且整个 USB 协议栈只在 USB_EXECUTOR 单个中断执行器上运行，
+/// 因此把 UsbDevice 所有权移动到该执行器是安全的（单核、无并发访问）。
+struct SendUsbDevice(UsbDevice);
+unsafe impl Send for SendUsbDevice {}
+
+#[embassy_executor::task]
+async fn usb_device_task(mut dev: SendUsbDevice) {
+    dev.0.run().await;
+}
+
+#[embassy_executor::task]
+async fn usb_msc_task(ep_out: UsbEpOut, ep_in: UsbEpIn, sd: &'static SdMutex) {
+    let mut ep_out = ep_out;
+    let mut ep_in = ep_in;
+    usb_msc::run(&mut ep_out, &mut ep_in, sd).await;
 }
 
 #[embassy_executor::task]

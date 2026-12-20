@@ -1,0 +1,114 @@
+# Pandora STM32L475 例程计划与进度
+
+最后更新：2026-12-21
+
+- 固件：`firmware/`（STM32L475VE，`no_std` + Embassy）
+- 桌面端：`desktop/`（GPUI-Kit，串口 + TCP `:9000`）
+- 参考：正点原子《STM32L475 开发指南-裸机例程 V1.1》36 个 HAL 库例程
+
+状态图例：✅ 完成　🟡 部分完成　⬜ 未开始　➖ 不适用/跳过
+
+## 总体进度
+
+- 官方 1–36 例程：**22 个完成，1 个部分完成，12 个未开始，1 个跳过**
+- 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
+- 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
+- 最近验证的 release 固件占用：`text ≈ 268 KB`、`bss ≈ 70.6 KB`（Flash 512 KB / RAM 96 KB）
+
+## 官方例程对照
+
+| 实验 | 名称 | 状态 | 当前实现/说明 |
+|---:|---|---|---|
+| 0-1 | Template 工程模板-新建工程 | ➖ | Rust/Embassy 工程无需 |
+| 0-2 | Template 工程模板-调试 | ➖ | 使用 probe-rs + defmt |
+| 0-3 | Template 工程模板-CubeMX | ➖ | 不使用 CubeMX |
+| 1 | 跑马灯 (RGB) | ✅ | PE7/PE8/PE9 共阳 RGB；启动轮换、主循环、待机 2s 慢闪 15ms |
+| 2 | 蜂鸣器 | ✅ | PB2 有源蜂鸣器；默认静音，仅第 6 页遥控 PLAY 响 120ms |
+| 3 | 按键输入 | ✅ | KEY0/KEY1/KEY2 + EXTI 中断，翻页与 RGB 开关 |
+| 4 | 串口通讯 | ✅ | USART1 TX (PA9) 115200 8N1：`$IMU` / `$BOOT` / `$LOG` |
+| 5 | 外部中断 | ✅ | 按键 EXTI、WK_UP、红外唤醒 |
+| 6 | 独立看门狗 | ✅ | IWDG 5s |
+| 7 | 窗口看门狗 | ✅ | WWDG 25ms，独立任务 + 阻塞路径喂狗 |
+| 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
+| 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
+| 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，6 页界面 |
+| 11 | USMART 调试组件 | ⬜ | 计划基于串口实现函数/变量命令 |
+| 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
+| 13 | 硬件随机数 | ✅ | RNG 生成 TCP 随机种子 |
+| 14 | 待机唤醒 | ✅ | STOP2 实现（非硬件 Standby），RTC 2s 慢闪 RGB；KEY/WK_UP/IR POWER 唤醒 |
+| 15 | ADC | ✅ | ADC1 VREFINT + 内部温度传感器 |
+| 16 | DAC | ✅ | DAC1 CH1 PA4 阶梯输出 |
+| 17 | DMA | ⬜ | 注意 DMA2_CH4 已用于 AP6181 SDIO |
+| 18 | 温湿度传感器 (AHT10) | ✅ | I2C 0x38，第 4 页诊断页显示 |
+| 19 | 光环境传感器 (AP3216C) | ✅ | I2C 0x1E，ALS/PS/IR 第 4 页显示 |
+| 20 | 六轴传感器 (ICM20608) | ✅ | bit-bang I2C，主界面 + `$IMU` 遥测 |
+| 21 | 红外接收 | ✅ | PB1/TIM3_CH4 输入捕获，NEC 38kHz 解码，第 5 页状态 |
+| 22 | 红外发送 | ⬜ | 计划实现 NEC 发射 |
+| 23 | QSPI 实验 (W25Q128) | ✅ | 16 MB QSPI Flash，WiFi 镜像分区 0x180000 |
+| 24 | FLASH 模拟 EEPROM | ⬜ | 已有 W25Q128，可按需补内部 Flash 模拟 |
+| 25 | 内存管理 | ➖ | Rust 静态内存/无堆场景跳过 |
+| 26 | SD 卡实验 | ✅ | SPI1 TF 卡驱动 + 500ms 热插拔检测（USB 活跃时暂停） |
+| 27 | FATFS 实验 | 🟡 | FAT32 只读（配置/RBL/字库/图片）；固件侧写文件未做；PC 可经 USB MSC 读写 |
+| 28 | 汉字显示 | ⬜ | 当前仅 8×16 ASCII 字库 |
+| 29 | 图片显示 | ⬜ | 计划 BMP/JPEG 解码显示（TF/FAT32） |
+| 30 | 音乐播放 | ⬜ | 计划 ES8388 + WAV 16bit 44.1kHz |
+| 31 | 录音机 | ⬜ | 计划 ES8388 录音保存 WAV |
+| 32 | FPU 实验 | ✅ | `thumbv7em-none-eabihf` 已启用硬件 FPU（无单独演示） |
+| 33 | DSP 实验 | ⬜ | 计划 FFT/FIR，可结合 ICM20608 数据 |
+| 34 | 串口 IAP | ⬜ | 计划 USART1 Bootloader + 固件升级 |
+| 35 | USB 读卡器 (Slave) | ✅ | USB OTG FS MSC 暴露 TF 卡；CMD18/CMD25 + 批量 Bulk IN 256B；release 实测约读 690 KB/s、写 360 KB/s、挂载约 4s |
+| 36 | USB 虚拟串口 (Slave) | ⬜ | 计划 USB CDC ACM |
+
+## 已完成的扩展功能
+
+- AP6181 (BCM43362) SDIO WiFi：WICED 固件加载、扫描、WPA2 STA 连接
+- 网络：DHCPv4、IPv6 SLAAC、DNS A/AAAA、TCP 客户端（域名/IPv4/IPv6 目标）
+- 桌面端：GPUI-Kit 双通道显示，串口 + TCP `:9000`；连接后立即并每 10s 下发 `$TIME`
+- 配置：`pandora.cfg` 支持 `wifi_ssid` / `wifi_pass` / `server_host` / `server_port` / `dns_server` / `standby_sec` / `tz_offset`
+- WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
+- 掉电/复位诊断：USART1 输出 `$BOOT,flags=...` 复位源标志
+- 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
+
+## 后续计划
+
+### 优先级 1
+
+1. **串口 IAP（实验 34）**
+   - 设计 Bootloader/应用分区与跳转
+   - USART1 传输协议、CRC 校验、升级失败保护
+   - 目标：脱离 ST-Link 升级固件
+2. **汉字/图片显示（实验 28/29）**
+   - 从 TF/FAT32 读取 GBK/点阵字库或 Unicode 字库
+   - BMP/JPEG 解码并显示到 ST7789
+   - 注意 SPI LCD 刷屏耗时与内存占用
+
+### 优先级 2
+
+3. **ES8388 音乐播放/录音（实验 30/31）**
+   - I2C 配置 ES8388 + I2S 音频链路
+   - WAV 解析、TF 卡流式播放与录音保存
+4. **USB CDC 虚拟串口（实验 36）**
+   - 与现有 MSC 组合时需评估端点/FIFO/IAD 和单接口限制
+   - 可用于遥测、命令行与 USMART 类调试
+
+### 优先级 3
+
+5. PWM 输出（实验 9）、NEC 红外发送（实验 22）
+6. DMA 实验（实验 17，避开 DMA2_CH4）
+7. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
+8. 内部 Flash 模拟 EEPROM（实验 24）
+9. FATFS 写文件（实验 27 剩余部分）
+10. USMART 调试组件（实验 11）
+
+## 开发与硬件注意事项
+
+- 定时器/外设占用：
+  - TIM2：Embassy 时间驱动
+  - TIM3_CH4：红外接收输入捕获
+  - TIM4：4Hz 更新中断（1Hz 计数、启动 RGB）
+  - TIM7：USB 中断执行器使用的向量
+  - SDMMC1 + DMA2_CH4：AP6181 SDIO
+  - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
+- USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
+- Flash 余量：不要把 WiFi RBL 镜像嵌入固件；继续保持 TF 卡/W25Q128 外部存放
+- 构建与烧录命令见根目录 [README.md](README.md)

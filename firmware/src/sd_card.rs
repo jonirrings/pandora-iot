@@ -27,7 +27,10 @@ const CMD12: u8 = 12;
 const CMD13: u8 = 13;
 const CMD16: u8 = 16;
 const CMD17: u8 = 17;
+const CMD18: u8 = 18;
+const CMD23: u8 = 23;
 const CMD24: u8 = 24;
+const CMD25: u8 = 25;
 const CMD41: u8 = 41;
 const CMD55: u8 = 55;
 const CMD58: u8 = 58;
@@ -79,7 +82,11 @@ impl SdCard {
     }
 
     fn wait_ready(&mut self) -> bool {
-        for _ in 0..0x0F_FFFF {
+        for i in 0..0x0F_FFFF {
+            // SD 卡内部写编程期间可能忙数十 ms, 必须持续喂 WWDG(25ms)
+            if (i & 0x3F) == 0 {
+                crate::wwdg_pet();
+            }
             if self.xfer(0xFF) == 0xFF {
                 return true;
             }
@@ -121,7 +128,10 @@ impl SdCard {
     }
 
     fn get_response(&mut self, expected: u8) -> bool {
-        for _ in 0..0xFFFF {
+        for i in 0..0xFFFF {
+            if (i & 0x3F) == 0 {
+                crate::wwdg_pet();
+            }
             if self.xfer(0xFF) == expected {
                 return true;
             }
@@ -199,6 +209,9 @@ impl SdCard {
                     loop {
                         self.send_cmd(CMD55, 0, 0x01);
                         r1 = self.send_cmd(CMD41, 0x4000_0000, 0x01);
+                        if (retry & 0x3F) == 0 {
+                            crate::wwdg_pet();
+                        }
                         if r1 == 0 || retry == 0 {
                             break;
                         }
@@ -226,6 +239,9 @@ impl SdCard {
                     loop {
                         self.send_cmd(CMD55, 0, 0x01);
                         r1 = self.send_cmd(CMD41, 0, 0x01);
+                        if (retry & 0x3F) == 0 {
+                            crate::wwdg_pet();
+                        }
                         if r1 == 0 || retry == 0 {
                             break;
                         }
@@ -239,6 +255,9 @@ impl SdCard {
                     let mut retry = 0x3FFFu32;
                     loop {
                         r1 = self.send_cmd(CMD1, 0, 0x01);
+                        if (retry & 0x3F) == 0 {
+                            crate::wwdg_pet();
+                        }
                         if r1 == 0 || retry == 0 {
                             break;
                         }
@@ -260,14 +279,17 @@ impl SdCard {
         }
     }
 
-    /// 读一个 512 字节扇区
-    pub fn read_block(&mut self, sector: u32, buf: &mut [u8; 512]) -> bool {
-        let addr = if self.card_type != SD_TYPE_V2HC {
+    fn block_addr(&self, sector: u32) -> u32 {
+        if self.card_type != SD_TYPE_V2HC {
             sector << 9
         } else {
             sector
-        };
-        let r1 = self.send_cmd(CMD17, addr, 0x01);
+        }
+    }
+
+    /// 读一个 512 字节扇区
+    pub fn read_block(&mut self, sector: u32, buf: &mut [u8; 512]) -> bool {
+        let r1 = self.send_cmd(CMD17, self.block_addr(sector), 0x01);
         let ok = r1 == 0 && self.recv_data(buf);
         self.dis_select();
         ok
@@ -275,12 +297,7 @@ impl SdCard {
 
     /// 写一个 512 字节扇区
     pub fn write_block(&mut self, sector: u32, buf: &[u8; 512]) -> bool {
-        let addr = if self.card_type != SD_TYPE_V2HC {
-            sector << 9
-        } else {
-            sector
-        };
-        let r1 = self.send_cmd(CMD24, addr, 0x01);
+        let r1 = self.send_cmd(CMD24, self.block_addr(sector), 0x01);
         if r1 != 0 {
             self.dis_select();
             return false;
@@ -301,6 +318,60 @@ impl SdCard {
         }
         self.dis_select();
         ok
+    }
+
+    /// 开始连续多块读 (CMD18)，保持 CS 有效；随后用 read_next_block 逐块读取
+    pub fn begin_read_blocks(&mut self, sector: u32) -> bool {
+        self.send_cmd(CMD18, self.block_addr(sector), 0x01) == 0
+    }
+
+    /// 读取连续数据流中的下一个 512 字节块
+    pub fn read_next_block(&mut self, buf: &mut [u8; 512]) -> bool {
+        self.recv_data(buf)
+    }
+
+    /// 结束连续多块读 (CMD12)
+    pub fn end_read_blocks(&mut self) {
+        let _ = self.send_cmd(CMD12, 0, 0x01);
+        self.dis_select();
+    }
+
+    /// 开始连续多块写 (CMD25)，保持 CS 有效；随后用 write_next_block 逐块写入
+    pub fn begin_write_blocks(&mut self, sector: u32, blocks: u32) -> bool {
+        if self.card_type != SD_TYPE_MMC {
+            let _ = self.send_cmd(CMD55, 0, 0x01);
+            let _ = self.send_cmd(CMD23, blocks, 0x01);
+        }
+        if self.send_cmd(CMD25, self.block_addr(sector), 0x01) != 0 {
+            self.dis_select();
+            return false;
+        }
+        true
+    }
+
+    /// 写入连续数据流中的下一个 512 字节块
+    pub fn write_next_block(&mut self, buf: &[u8; 512]) -> bool {
+        if !self.wait_ready() {
+            return false;
+        }
+        self.xfer(0xFC);
+        let mut tmp = *buf;
+        let _ = self.spi.blocking_transfer_in_place(&mut tmp);
+        self.xfer(0xFF); // 伪 CRC
+        self.xfer(0xFF);
+        let resp = self.xfer(0xFF);
+        (resp & 0x1F) == 0x05
+    }
+
+    /// 结束连续多块写 (发送停止令牌 0xFD)
+    pub fn end_write_blocks(&mut self, ok: bool) -> bool {
+        let mut result = false;
+        if ok && self.wait_ready() {
+            self.xfer(0xFD);
+            result = self.wait_ready();
+        }
+        self.dis_select();
+        result
     }
 
     /// 是否已成功初始化
