@@ -3,17 +3,17 @@
 最后更新：2026-12-21
 
 - 固件：`firmware/`（STM32L475VE，`no_std` + Embassy）
-- 桌面端：`desktop/`（GPUI-Kit，TCP `:9000` 网络遥测 + 串口兼容显示）
+- 桌面端：`desktop/`（GPUI-Kit，TCP `:9000` 网络遥测 + 自绘标题栏 / 客户端装饰）
 - 参考：正点原子《STM32L475 开发指南-裸机例程 V1.1》36 个 HAL 库例程
 
 状态图例：✅ 完成　🟡 部分完成　⬜ 未开始　➖ 不适用/跳过
 
 ## 总体进度
 
-- 官方 1–36 例程：**30 个完成，0 个部分完成，5 个未开始，1 个跳过**
+- 官方 1–36 例程：**35 个完成，0 个部分完成，0 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 348 KB`、`data ≈ 1.5 KB`、`bss ≈ 82 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 367 KB`、`data ≈ 1.5 KB`、`bss ≈ 83 KB`（应用 Flash 分区 446 KB + 2 KB EEPROM 保留页 / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -30,7 +30,7 @@
 | 6 | 独立看门狗 | ✅ | IWDG 5s |
 | 7 | 窗口看门狗 | ✅ | WWDG 25ms，独立任务 + 阻塞路径喂狗 |
 | 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
-| 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
+| 9 | PWM 输出 | ✅ | TIM5_CH1/CH2 → PA0/PA1 AF2，1 kHz (1MHz/ARR999)，驱动板载电机；`pwm on/off/sweep/ch1/ch2/status`，自动扫描 500..1000 往返并正反转；TIM2 仍作 Embassy 时间驱动 |
 | 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，10 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
 | 11 | USMART 调试组件 | ✅ | USART1 115200 + USB CDC ACM 共用文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)；输入字符回显到来源通道并支持退格编辑；新增 FAT32 命令 `ls`/`stat`/`rm`/`rmdir`/`df` (解析目录、删除文件/空目录、FSInfo 空闲簇统计)；解析执行拆分到 `shell.rs` |
 | 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
@@ -38,14 +38,14 @@
 | 14 | 待机唤醒 | ✅ | STOP2 实现（非硬件 Standby），RTC 2s 慢闪 RGB；KEY/WK_UP/IR POWER 唤醒 |
 | 15 | ADC | ✅ | ADC1 VREFINT + 内部温度传感器 |
 | 16 | DAC | ✅ | DAC1 CH1 PA4 阶梯输出 |
-| 17 | DMA | ⬜ | 注意 DMA2_CH4 已用于 AP6181 SDIO |
+| 17 | DMA | ✅ | USART1_TX 使用 DMA1_Channel4 (C4S=2)，存储器→外设 8-bit，256B 静态缓冲；`dma [bytes]` 实测 64B 5552us、128B 11104us 并校验 TC；避开 DMA2_CH4 SDIO 与音频 DMA2_CH1/2 |
 | 18 | 温湿度传感器 (AHT10) | ✅ | I2C 0x38，第 4 页诊断页显示 |
 | 19 | 光环境传感器 (AP3216C) | ✅ | I2C 0x1E，ALS/PS/IR 第 4 页显示 |
 | 20 | 六轴传感器 (ICM20608) | ✅ | bit-bang I2C，主界面 + `$IMU` 遥测 |
 | 21 | 红外接收 | ✅ | PB1/TIM3_CH4 输入捕获，NEC 38kHz 解码，第 5 页状态 |
-| 22 | 红外发送 | ⬜ | 计划实现 NEC 发射 |
+| 22 | 红外发送 | ✅ | PB0 38kHz 载波 (13us 低/13us 高) + NEC 9ms/4.5ms 引导 + 32 位数据/重复码，TIM5 1MHz 计数器微秒延时；`irtx [key] [repeats]`，实测自发自收 POWER 键帧 (nec=0x45, sym=POWER) |
 | 23 | QSPI 实验 (W25Q128) | ✅ | 16 MB QSPI Flash，WiFi 镜像分区 0x180000，Unicode 字库分区 0x200000 |
-| 24 | FLASH 模拟 EEPROM | ⬜ | 已有 W25Q128，可按需补内部 Flash 模拟 |
+| 24 | FLASH 模拟 EEPROM | ✅ | 应用分区末尾保留 2KB 页 0x0807F800；`ee read/write <text>/clear` 整页擦除 + 112B 记录 + CRC32 + 回读校验，支持跨复位保存；memory.x 应用缩至 446KB，bootloader 上限同步 |
 | 25 | 内存管理 | ➖ | Rust 静态内存/无堆场景跳过 |
 | 26 | SD 卡实验 | ✅ | SPI1 TF 卡驱动 + 500ms 热插拔检测（USB 活跃时暂停） |
 | 27 | FATFS 实验 | ✅ | FAT32 读写：读取配置/RBL/字库/图片/音频与子目录查找；新建 8.3 文件、分配/链接簇、双 FAT 更新、目录项写入与 WAV 头回填 (录音 REC###.WAV)；命令行支持列目录/stat/删除文件/删除空目录/FSInfo df，PC 可经 USB MSC 读写 |
@@ -54,7 +54,7 @@
 | 30 | 音乐播放 | ✅ | 第 9 页：ES8388 I2C + SAI1 Block A I2S (PLLSAI2 45.142857MHz，44.1kHz/16-bit/立体声)，流式播放 WAV PCM；KEY1 播放/暂停，WK_UP 下一曲，自动循环 TONE/CHORD/STEREO 及自动发现的 AUDIO/REC###.WAV；遥控器 VOL+/VOL- 调 ES8388 音量 |
 | 31 | 录音机 | ✅ | 第 10 页：板载差分 MIC -> ES8388 ADC -> SAI1 Block B 同步接收 (Master A 发 0 时钟)，16-bit 44.1kHz 立体声，FAT32 写入 AUDIO/REC###.WAV (最长 120s)，WAV 头回填；KEY1 录音/停止保存，WK_UP 播放最后录音；实测录音 0 overrun、文件头/大小/波形校验通过 |
 | 32 | FPU 实验 | ✅ | `thumbv7em-none-eabihf` 已启用硬件 FPU（无单独演示） |
-| 33 | DSP 实验 | ⬜ | 计划 FFT/FIR，可结合 ICM20608 数据 |
+| 33 | DSP 实验 | ✅ | `dsp` 运行 128 点 radix-2 FFT（查表旋转因子，f32，实测 272us；峰值 bin24/1500Hz/3200、bin12/750Hz/1920、bin3/188Hz/640）与 8 抽头 FIR (dc=100, alt=0, ok=1) |
 | 34 | 串口 IAP | ✅ | Bootloader @0x08000000 (64KB) + 应用 @0x08010000 (448KB)；USART1 115200 帧协议 (CRC16/CRC32)，`scripts/iap_flash.py` 升级；已实测串口升级并跳转 |
 | 35 | USB 读卡器 (Slave) | ✅ | USB OTG FS MSC 暴露 TF 卡；CMD18/CMD25 + 批量 Bulk IN 256B；release 实测约读 690 KB/s、写 360 KB/s、挂载约 4s |
 | 36 | USB 虚拟串口 (Slave) | ✅ | USB OTG FS 复合设备：MSC (TF 卡) + CDC ACM 命令行串口；IAD 复合描述符，5 个非控制端点；Bulk IN FIFO 384B 适配 320-word 共享 FIFO；CDC 与 UART1 共用 USMART 命令行；已接 OTG 主机实测枚举为 0483:5720 (Pandora TF MSC + CDC)，/dev/ttyACM0 命令行 help/status/ls/stat/df 收发正常 |
@@ -63,7 +63,7 @@
 
 - AP6181 (BCM43362) SDIO WiFi：WICED 固件加载、扫描、WPA2 STA 连接
 - 网络：DHCPv4、IPv6 SLAAC、DNS A/AAAA、TCP 客户端（域名/IPv4/IPv6 目标）
-- 桌面端：GPUI-Kit 双通道显示，串口 + TCP `:9000`；连接后立即并每 10s 下发 `$TIME`
+- 桌面端：GPUI-Kit 仅 TCP `:9000` 网络遥测显示 + 自绘标题栏；连接后立即并每 10s 下发 `$TIME`
 - 配置：`pandora.cfg` 支持 `wifi_ssid` / `wifi_pass` / `server_host` / `server_port` / `dns_server` / `standby_sec` / `tz_offset` / `hostname` / `ntp_server`
 - DHCPv4 请求携带 Host Name option 12（默认 `pandora`，可在 `pandora.cfg` 配置），并请求 option 42 NTP 服务器
 - 时间同步：支持桌面端 TCP `$TIME` 与 NTP (SNTP) 客户端；NTP 服务器优先取 `ntp_server`，其次 DHCP option 42，未提供时回退 `ntp.aliyun.com`；自动/手动（NET 页 KEY1）对时
@@ -78,23 +78,16 @@
 - 依赖更新：桌面端 `gpui-kit` 1.0.0 → 1.1.0 (及同源 gpui-base/component/fast 1.1.0/0.1.24、tokio 1.55 等锁文件更新) 构建通过；固件 `embassy-stm32 0.6.0` 为最新版，`embassy-usb 0.7.0`/`embassy-sync 0.9.0` 与当前 embassy-stm32 0.6 依赖体系不兼容，暂不跨大版本升级
 - WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
 - 掉电/复位诊断：TCP 网络遥测在连接后补发 `$BOOT,flags=...` 复位源标志 (UART 不再输出)
+- 桌面端：移除串口遥测线程与 `serialport` 依赖，仅接收 TCP 网络遥测；窗口使用 gpui-component `TitleBar` 自绘标题栏并显式客户端装饰，解决 GNOME Wayland 下缺少标题栏/最小化/最大化/关闭按钮的问题
 - 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
 
 ## 后续计划
 
-### 优先级 1
+### 后续可选扩展
 
-1. 9 PWM 输出、22 NEC 红外发送、17 DMA、24 内部 Flash 模拟 EEPROM、33 DSP (FFT/FIR) 等剩余例程
-2. 可选：桌面端命令行输入框、TF 录音文件批量管理 (已具备固件 `rm`/`ls` 基础)
-
-### 优先级 2
-
-### 优先级 3
-
-3. PWM 输出（实验 9）、NEC 红外发送（实验 22）
-4. DMA 实验（实验 17，避开 DMA2_CH4）
-5. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
-6. 内部 Flash 模拟 EEPROM（实验 24）
+1. 桌面端命令行输入框/终端（通过 USB CDC ACM 或 TCP），以及 TF 录音文件批量管理（固件已具备 `ls/stat/rm/rmdir/df`）
+2. 将 DSP 连接到实时 IMU 采样流做振动频谱显示，或增加 PWM 独立调光页面
+3. 保持单一 5V 供电条件下定期复测 USB MSC + CDC 复合设备、WiFi 与低功耗待机
 
 ## 开发与硬件注意事项
 
@@ -103,12 +96,14 @@
   - TIM2：Embassy 时间驱动
   - TIM3_CH4：红外接收输入捕获
   - TIM4：4Hz 更新中断（1Hz 计数、启动 RGB）
+  - TIM5：1MHz PWM 输出 (CH1/CH2 → PA0/PA1 电机，实验9) + 红外发射微秒延时基准 (实验22)
   - TIM7：USB 中断执行器使用的向量
+  - DMA1_Channel4：USART1_TX DMA 测试 (实验17)
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前约 350KB，余量约 98KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
-- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 324 KB/448 KB，主 SRAM 剩余约 18 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 446KB（当前约 367KB），末尾 2KB 页 `0x0807F800` 保留给实验 24 内部 Flash EEPROM（Bootloader APP_MAX_SIZE=446KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
+- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 367 KB/446 KB，主 SRAM 剩余约 11 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

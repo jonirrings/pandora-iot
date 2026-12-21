@@ -4,16 +4,23 @@
 //! 包含音频/页面/外设控制以及 FAT32 文件系统命令 (ls/stat/rm/rmdir/df)。
 
 use embassy_stm32::dac::{DacChannel, Value};
+use embassy_stm32::flash::{Blocking as FlashBlocking, Flash};
 use embassy_stm32::gpio::Output;
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::usart::UartTx;
 
 use crate::audio;
+use crate::dma_test;
+use crate::dsp;
+use crate::eeprom;
 use crate::es8388;
 use crate::fat32::Fat32;
 use crate::i2c_bitbang::BitI2c;
+use crate::ir;
+use crate::ir_tx;
 use crate::lcd::Lcd;
 use crate::net;
+use crate::pwm;
 use crate::state::*;
 use crate::ui;
 
@@ -34,6 +41,12 @@ pub(crate) struct ShellCtx<'a> {
     pub led_changed: &'a mut bool,
     /// 输入来源: false=USART1, true=USB CDC ACM；回复/回显只返回来源通道
     pub from_usb: bool,
+    /// 内部 Flash (EEPROM 实验 24)
+    pub flash: &'a mut Flash<'static, FlashBlocking>,
+    /// DMA1_CH1 存储器测试 (实验 17)
+    pub dma: &'a mut dma_test::DmaTester,
+    /// PB0 红外发射 (实验 22)
+    pub ir_tx: &'a mut ir_tx::IrTx,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +77,19 @@ pub(crate) enum ConsoleCmd<'a> {
     Ping,
     ImuTelem(bool),
     ImuScaled(bool),
+    PwmOn,
+    PwmOff,
+    PwmCh1(u16),
+    PwmCh2(u16),
+    PwmStatus,
+    Dma(u32),
+    IrTx(u8, u8),
+    IrStatus,
+    IrClear,
+    EeRead,
+    EeWrite(&'a str),
+    EeClear,
+    Dsp,
     Ls(&'a str),
     Stat(&'a str),
     Rm(&'a str),
@@ -90,6 +116,7 @@ pub(crate) fn parse_console_cmd<'a>(line: &'a str) -> ConsoleCmd<'a> {
     let mut it = line.split_whitespace();
     let cmd = it.next().unwrap_or("");
     let arg = it.next().unwrap_or("");
+    let arg2 = it.next().unwrap_or("");
     if cmd.eq_ignore_ascii_case("help") || cmd.eq_ignore_ascii_case("?") {
         ConsoleCmd::Help
     } else if cmd.eq_ignore_ascii_case("status") {
@@ -191,6 +218,57 @@ pub(crate) fn parse_console_cmd<'a>(line: &'a str) -> ConsoleCmd<'a> {
         ConsoleCmd::Rmdir(arg)
     } else if cmd.eq_ignore_ascii_case("df") || cmd.eq_ignore_ascii_case("free") {
         ConsoleCmd::Df
+    } else if cmd.eq_ignore_ascii_case("pwm") {
+        if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
+            ConsoleCmd::PwmStatus
+        } else if arg.eq_ignore_ascii_case("on")
+            || arg.eq_ignore_ascii_case("sweep")
+            || arg.eq_ignore_ascii_case("start")
+        {
+            ConsoleCmd::PwmOn
+        } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("stop") {
+            ConsoleCmd::PwmOff
+        } else if arg.eq_ignore_ascii_case("ch1") {
+            match parse_uint(arg2) {
+                Some(n) => ConsoleCmd::PwmCh1(n.min(1000) as u16),
+                None => ConsoleCmd::Unknown,
+            }
+        } else if arg.eq_ignore_ascii_case("ch2") {
+            match parse_uint(arg2) {
+                Some(n) => ConsoleCmd::PwmCh2(n.min(1000) as u16),
+                None => ConsoleCmd::Unknown,
+            }
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("dma") {
+        let n = parse_uint(arg).unwrap_or(128).clamp(1, 256);
+        ConsoleCmd::Dma(n)
+    } else if cmd.eq_ignore_ascii_case("ir") {
+        if arg.eq_ignore_ascii_case("clear") || arg.eq_ignore_ascii_case("reset") {
+            ConsoleCmd::IrClear
+        } else {
+            ConsoleCmd::IrStatus
+        }
+    } else if cmd.eq_ignore_ascii_case("irtx") {
+        let key = parse_uint(arg).unwrap_or(162).min(255) as u8;
+        let rep = parse_uint(arg2).unwrap_or(0).min(4) as u8;
+        ConsoleCmd::IrTx(key, rep)
+    } else if cmd.eq_ignore_ascii_case("ee") || cmd.eq_ignore_ascii_case("eeprom") {
+        if arg.is_empty() || arg.eq_ignore_ascii_case("read") {
+            ConsoleCmd::EeRead
+        } else if arg.eq_ignore_ascii_case("clear") || arg.eq_ignore_ascii_case("erase") {
+            ConsoleCmd::EeClear
+        } else if arg.eq_ignore_ascii_case("write") {
+            let trimmed = line.trim();
+            let after_cmd = trimmed.get(cmd.len()..).unwrap_or("").trim_start();
+            let after_arg = after_cmd.get(arg.len()..).unwrap_or("").trim_start();
+            ConsoleCmd::EeWrite(after_arg)
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("dsp") {
+        ConsoleCmd::Dsp
     } else if cmd.eq_ignore_ascii_case("imu") {
         if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("1") {
             ConsoleCmd::ImuTelem(true)
@@ -380,6 +458,9 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             console_reply(ctx.uart, from_usb, " rec [start|stop] | led on|off|auto|red|green|blue");
             console_reply(ctx.uart, from_usb, " dac on|off|step | beep [ms] | ntp | ping");
             console_reply(ctx.uart, from_usb, " imu on|off|raw|scaled");
+            console_reply(ctx.uart, from_usb, " pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status");
+            console_reply(ctx.uart, from_usb, " dma [bytes<=256] | dsp | ir [clear] | irtx [key] [rep<=4]");
+            console_reply(ctx.uart, from_usb, " ee [read|write <text>|clear]");
             console_reply(ctx.uart, from_usb, " ls [dir] | stat <path> | rm <file> | rmdir <dir> | df");
         }
         ConsoleCmd::Status => {
@@ -561,6 +642,162 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             IMU_SCALED.store(sc, core::sync::atomic::Ordering::Relaxed);
             *ctx.footer_changed = true;
             console_reply(ctx.uart, from_usb, if sc { "OK imu scaled" } else { "OK imu raw" });
+        }
+        ConsoleCmd::PwmOn => {
+            pwm::start_sweep();
+            console_reply(ctx.uart, from_usb, "OK pwm sweep 1kHz 500..1000");
+        }
+        ConsoleCmd::PwmOff => {
+            pwm::off();
+            console_reply(ctx.uart, from_usb, "OK pwm off");
+        }
+        ConsoleCmd::PwmCh1(v) => {
+            pwm::set_ch1(v);
+            let mut lb = LineBuf::new();
+            let _ = core::fmt::write(&mut lb, format_args!("OK pwm ch1={} ch2=0", pwm::ch1()));
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::PwmCh2(v) => {
+            pwm::set_ch2(v);
+            let mut lb = LineBuf::new();
+            let _ = core::fmt::write(&mut lb, format_args!("OK pwm ch1=0 ch2={}", pwm::ch2()));
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::PwmStatus => {
+            let mut lb = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut lb,
+                format_args!(
+                    "pwm={} sweep={} ch1={} ch2={} freq=1kHz",
+                    if pwm::enabled() { 1 } else { 0 },
+                    if pwm::sweeping() { 1 } else { 0 },
+                    pwm::ch1(),
+                    pwm::ch2()
+                ),
+            );
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::Dma(bytes) => {
+            let (ok, us) = ctx.dma.run(bytes as usize);
+            let mut lb = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut lb,
+                format_args!(
+                    "OK dma tx bytes={} ok={} us={}",
+                    bytes,
+                    if ok { 1 } else { 0 },
+                    us
+                ),
+            );
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::IrTx(key, rep) => {
+            ctx.ir_tx.send_nec(0, key, rep);
+            let mut lb = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut lb,
+                format_args!("OK irtx addr=0 key={} repeats={}", key, rep),
+            );
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::IrStatus => {
+            let st = ir::status();
+            let mut lb = LineBuf::new();
+            if st.seen {
+                let _ = core::fmt::write(
+                    &mut lb,
+                    format_args!(
+                        "ir seen=1 addr={} key={} nec=0x{:02X} sym={} rep={} total={} irtx={} lasttx={}",
+                        st.addr,
+                        st.key,
+                        st.nec_cmd,
+                        st.symbol,
+                        st.repeat,
+                        st.total,
+                        ir_tx::count(),
+                        ir_tx::last_key()
+                    ),
+                );
+            } else {
+                let _ = core::fmt::write(
+                    &mut lb,
+                    format_args!(
+                        "ir seen=0 total={} irtx={} lasttx={}",
+                        st.total,
+                        ir_tx::count(),
+                        ir_tx::last_key()
+                    ),
+                );
+            }
+            console_reply(ctx.uart, from_usb, lb.as_str());
+        }
+        ConsoleCmd::IrClear => {
+            ir::reset_stats();
+            console_reply(ctx.uart, from_usb, "OK ir stats cleared");
+        }
+        ConsoleCmd::EeRead => match eeprom::read(ctx.flash) {
+            Some((len, data)) => {
+                let txt = eeprom::format_text(len, &data);
+                let mut lb = LineBuf::new();
+                let _ = core::fmt::write(
+                    &mut lb,
+                    format_args!("OK ee len={} data={}", len, txt.as_str()),
+                );
+                console_reply(ctx.uart, from_usb, lb.as_str());
+            }
+            None => console_reply(ctx.uart, from_usb, "OK ee empty"),
+        },
+        ConsoleCmd::EeWrite(text) => match eeprom::write(ctx.flash, text.as_bytes()) {
+            Ok(len) => {
+                let mut lb = LineBuf::new();
+                let _ = core::fmt::write(&mut lb, format_args!("OK ee write len={}", len));
+                console_reply(ctx.uart, from_usb, lb.as_str());
+            }
+            Err(()) => console_reply(ctx.uart, from_usb, "ERR ee write failed"),
+        },
+        ConsoleCmd::EeClear => {
+            if eeprom::clear(ctx.flash) {
+                console_reply(ctx.uart, from_usb, "OK ee clear");
+            } else {
+                console_reply(ctx.uart, from_usb, "ERR ee clear failed");
+            }
+        }
+        ConsoleCmd::Dsp => {
+            let r = dsp::run();
+            let mut l1 = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut l1,
+                format_args!(
+                    "OK dsp fft128 us={} p1=bin{}/{}Hz/{}",
+                    r.fft_us, r.peaks[0].bin, r.peaks[0].freq_hz, r.peaks[0].mag
+                ),
+            );
+            console_reply(ctx.uart, from_usb, l1.as_str());
+            let mut l2 = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut l2,
+                format_args!(
+                    "dsp peaks p2=bin{}/{}Hz/{} p3=bin{}/{}Hz/{}",
+                    r.peaks[1].bin,
+                    r.peaks[1].freq_hz,
+                    r.peaks[1].mag,
+                    r.peaks[2].bin,
+                    r.peaks[2].freq_hz,
+                    r.peaks[2].mag
+                ),
+            );
+            console_reply(ctx.uart, from_usb, l2.as_str());
+            let mut l3 = LineBuf::new();
+            let _ = core::fmt::write(
+                &mut l3,
+                format_args!(
+                    "dsp fir dc={} alt={} ok={}",
+                    r.fir_dc,
+                    r.fir_alt,
+                    if r.fir_ok { 1 } else { 0 }
+                ),
+            );
+            console_reply(ctx.uart, from_usb, l3.as_str());
         }
         ConsoleCmd::Ls(_) | ConsoleCmd::Stat(_) | ConsoleCmd::Rmdir(_) | ConsoleCmd::Df => {
             cmd_fs(ctx, cmd).await;

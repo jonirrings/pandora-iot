@@ -1,11 +1,11 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui_kit::assets::Assets;
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 const BAUD_RATE: u32 = 115200;
@@ -108,86 +108,6 @@ fn handle_line(state: &Arc<Mutex<ChannelState>>, line: &str) {
     ch.note = None;
 }
 
-fn find_serial_port() -> Option<String> {
-    if let Ok(p) = std::env::var("PANDORA_SERIAL") {
-        if Path::new(&p).exists() {
-            return Some(p);
-        }
-    }
-    for i in 0..8 {
-        let p = format!("/dev/ttyACM{i}");
-        if Path::new(&p).exists() {
-            return Some(p);
-        }
-    }
-    None
-}
-
-/// USB 串口通道: 读取 ST-Link 虚拟串口 (USART1, 115200) 上的 IMU 文本帧
-fn serial_thread(state: Arc<Mutex<ChannelState>>) {
-    loop {
-        let Some(path) = find_serial_port() else {
-            {
-                let mut ch = state.lock().unwrap();
-                ch.connected = false;
-                ch.source = "自动检测 /dev/ttyACM*".into();
-                ch.note = Some("未找到串口设备，等待接入...".into());
-            }
-            thread::sleep(Duration::from_secs(1));
-            continue;
-        };
-        {
-            let mut ch = state.lock().unwrap();
-            ch.connected = false;
-            ch.source = format!("{} @ {}", path, BAUD_RATE);
-            ch.note = Some("正在打开串口...".into());
-        }
-        match serialport::new(&path, BAUD_RATE)
-            .timeout(Duration::from_millis(100))
-            .open()
-        {
-            Ok(mut port) => {
-                {
-                    let mut ch = state.lock().unwrap();
-                    ch.connected = true;
-                    ch.note = None;
-                }
-                let mut acc: Vec<u8> = Vec::new();
-                let mut buf = [0u8; 256];
-                loop {
-                    match port.read(&mut buf) {
-                        Ok(0) => thread::sleep(Duration::from_millis(20)),
-                        Ok(n) => {
-                            acc.extend_from_slice(&buf[..n]);
-                            while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-                                let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
-                                let line = String::from_utf8_lossy(&line_bytes);
-                                handle_line(&state, &line);
-                            }
-                            if acc.len() > 4096 {
-                                acc.clear();
-                            }
-                        }
-                        Err(e) if e.kind() == ErrorKind::TimedOut => {}
-                        Err(e) => {
-                            let mut ch = state.lock().unwrap();
-                            ch.connected = false;
-                            ch.note = Some(format!("串口读取错误: {}", e));
-                            break;
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                let mut ch = state.lock().unwrap();
-                ch.connected = false;
-                ch.note = Some(format!("打开串口失败: {}", e));
-            }
-        }
-        thread::sleep(Duration::from_secs(1));
-    }
-}
-
 fn handle_tcp_client(state: &Arc<Mutex<ChannelState>>, mut stream: TcpStream) {
     let peer = stream
         .peer_addr()
@@ -283,29 +203,19 @@ fn tcp_thread(state: Arc<Mutex<ChannelState>>) {
 }
 
 struct PandoraView {
-    usb_state: Arc<Mutex<ChannelState>>,
     net_state: Arc<Mutex<ChannelState>>,
-    usb: ChannelView,
     net: ChannelView,
 }
 
 impl PandoraView {
-    fn new(
-        usb_state: Arc<Mutex<ChannelState>>,
-        net_state: Arc<Mutex<ChannelState>>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let usb = ChannelView::snapshot(&usb_state.lock().unwrap());
+    fn new(net_state: Arc<Mutex<ChannelState>>, cx: &mut Context<Self>) -> Self {
         let net = ChannelView::snapshot(&net_state.lock().unwrap());
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(100))
                 .await;
             let alive = this.update(cx, |view, cx| {
-                let usb = ChannelView::snapshot(&view.usb_state.lock().unwrap());
-                let net = ChannelView::snapshot(&view.net_state.lock().unwrap());
-                view.usb = usb;
-                view.net = net;
+                view.net = ChannelView::snapshot(&view.net_state.lock().unwrap());
                 cx.notify();
             });
             if alive.is_err() {
@@ -313,12 +223,7 @@ impl PandoraView {
             }
         })
         .detach();
-        Self {
-            usb_state,
-            net_state,
-            usb,
-            net,
-        }
+        Self { net_state, net }
     }
 
     fn render_channel(&self, title: &str, accent: u32, ch: &ChannelView) -> impl IntoElement {
@@ -476,8 +381,7 @@ fn stat_box(label: &str, value: String) -> impl IntoElement {
 
 impl Render for PandoraView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let usb_card = self.render_channel("串口 (调试/命令行)", 0x58A6FF, &self.usb);
-        let net_card = self.render_channel("网络 (TCP)", 0x3FB950, &self.net);
+        let net_card = self.render_channel("网络遥测 (TCP)", 0x3FB950, &self.net);
 
         div()
             .size_full()
@@ -485,78 +389,89 @@ impl Render for PandoraView {
             .flex_col()
             .bg(rgb(0x0D1117))
             .text_color(rgb(0xC9D1D9))
-            .p_5()
-            .gap_4()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_2xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xF0F6FC))
-                            .child("Pandora IoT 数据节点"),
-                    )
+                // Linux(GNOME Wayland) 默认使用客户端装饰，需要应用自绘标题栏；
+                // TitleBar 同时提供标题、拖动/双击最大化以及最小化/最大化/关闭按钮。
+                TitleBar::new()
+                    .bg(rgb(0x161B22))
+                    .text_color(rgb(0xF0F6FC))
                     .child(
                         div()
                             .text_sm()
-                            .text_color(rgb(0x8B949E))
-                            .child("TCP 网络遥测实时监控 · 串口/USB CDC 命令行调试"),
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Pandora IoT 桌面端"),
                     ),
             )
-            .child(div().flex().gap_4().flex_1().child(usb_card).child(net_card))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x8B949E))
-                    .child(format!(
-                        "遥测: TCP 监听 0.0.0.0:{} (IPv4/IPv6)   |   命令行: USART1 {} 8N1 或 USB CDC ACM   |   帧: $IMU/$ENV/$SYS/$BOOT/$LOG",
-                        TCP_PORT, BAUD_RATE
-                    )),
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .p_5()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_2xl()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(0xF0F6FC))
+                                    .child("Pandora IoT 数据节点"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(0x8B949E))
+                                    .child("TCP 网络遥测实时监控"),
+                            ),
+                    )
+                    .child(div().flex().gap_4().flex_1().min_h_0().child(net_card))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x8B949E))
+                            .child(format!(
+                                "遥测: TCP 监听 0.0.0.0:{} (IPv4/IPv6)   |   命令行: USART1 {} 8N1 或 USB CDC ACM (外部终端)   |   帧: $IMU/$ENV/$SYS/$BOOT/$LOG",
+                                TCP_PORT, BAUD_RATE
+                            )),
+                    ),
             )
     }
 }
 
 fn main() {
-    let usb_state = Arc::new(Mutex::new(ChannelState::default()));
     let net_state = Arc::new(Mutex::new(ChannelState::default()));
 
     {
-        let usb_state = usb_state.clone();
-        thread::spawn(move || serial_thread(usb_state));
         let net_state = net_state.clone();
         thread::spawn(move || tcp_thread(net_state));
     }
 
-    let usb_for_ui = usb_state.clone();
     let net_for_ui = net_state.clone();
     gpui_kit::application()
         .with_assets(Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let usb = usb_for_ui.clone();
+            let mut options = TitleBar::window_options();
+            options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+                point(px(120.0), px(120.0)),
+                size(px(980.0), px(640.0)),
+            )));
+            options.window_min_size = Some(size(px(720.0), px(480.0)));
+            options.window_decorations = Some(WindowDecorations::Client);
+            options.app_id = Some("pandora-desktop".into());
+            if let Some(titlebar) = options.titlebar.as_mut() {
+                titlebar.title = Some("Pandora IoT 桌面端".into());
+            }
             let net = net_for_ui.clone();
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(120.0), px(120.0)),
-                        size(px(980.0), px(640.0)),
-                    ))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Pandora IoT 桌面端".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                cx,
-                move |_, cx| {
-                    let usb = usb.clone();
-                    let net = net.clone();
-                    cx.new(|cx| PandoraView::new(usb, net, cx))
-                },
-            )
+            gpui_kit::open_window(options, cx, move |_, cx| {
+                let net = net.clone();
+                cx.new(|cx| PandoraView::new(net, cx))
+            })
             .detach_and_log_err(cx);
         });
 }

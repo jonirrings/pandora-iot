@@ -39,7 +39,7 @@ fn defmt_panic() -> ! {
 const APP_BASE: u32 = 0x0801_0000;
 const FLASH_BASE: u32 = 0x0800_0000;
 const APP_OFFSET: u32 = APP_BASE - FLASH_BASE;
-const APP_MAX_SIZE: usize = 448 * 1024;
+const APP_MAX_SIZE: usize = 446 * 1024; // 末尾 2KB (0x0807F800) 保留给应用内部 Flash EEPROM
 const PAGE_SIZE: u32 = 2048;
 const SYNC_BYTE: u8 = 0x55;
 const MAGIC0: u8 = 0xA5;

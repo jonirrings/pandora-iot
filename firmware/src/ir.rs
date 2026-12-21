@@ -248,9 +248,9 @@ pub fn scan() -> Option<IrEvent> {
         let c2 = (rec & 0xFF) as u8;
         let valid = t1 == !t2 && c1 == !c2 && (st.sta & 0x80) != 0;
         if !valid {
+            // 无效/干扰帧只丢弃当前解码状态，保留最近一次有效按键信息
             st.sta &= !(1 << 6);
             st.cnt = 0;
-            st.last_key = 0;
             return None;
         }
         let key = c1;

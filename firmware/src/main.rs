@@ -9,6 +9,7 @@ use embassy_executor::Spawner;
 use embassy_stm32::adc::{Adc, SampleTime};
 use embassy_stm32::dac::{Ch1, DacChannel, Value};
 use embassy_stm32::exti::ExtiInput;
+use embassy_stm32::flash::{Blocking as FlashBlocking, Flash};
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::interrupt::typelevel::{Handler, Interrupt, TIM4, USART1};
 use embassy_stm32::mode::Async;
@@ -31,6 +32,9 @@ mod ap3216c;
 mod audio;
 mod config;
 mod console;
+mod dma_test;
+mod dsp;
+mod eeprom;
 mod es8388;
 mod fat32;
 mod font;
@@ -41,8 +45,10 @@ mod ir;
 mod jpeg;
 mod lcd;
 mod net;
+mod ir_tx;
 mod picture;
 mod power;
+mod pwm;
 mod sd_card;
 mod shell;
 mod state;
@@ -225,6 +231,18 @@ async fn main(sp: Spawner) {
     lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
     lcd.show_string(12, 110, "Initializing...", COLOR_CYAN, COLOR_BLACK);
     defmt::info!("LCD init done");
+
+    // 实验9/17/22/24 外设初始化: TIM5 PWM (PA0/PA1), DMA1_CH1 测试, PB0 红外发射, 内部 Flash EEPROM
+    pwm::init(p.TIM5, p.PA0, p.PA1);
+    let mut dma_tester = dma_test::DmaTester::new();
+    let mut ir_tx_dev = ir_tx::IrTx::new(p.PB0);
+    let mut internal_flash: Flash<'static, FlashBlocking> = Flash::new_blocking(p.FLASH);
+    if let Some((len, data)) = eeprom::read(&mut internal_flash) {
+        let lb = eeprom::format_text(len, &data);
+        defmt::info!("EEPROM: len={} data={}", len as u32, lb.as_str());
+    } else {
+        defmt::info!("EEPROM: empty");
+    }
 
     // ICM20608 I2C bit-bang: PC0=SCL, PC1=SDA (AD0 板上接地 -> 0x68)
     // I2C bit-bang: PC0/PC1 共享给 ICM20608 + AP3216C, PD6=SCL2 + PC1 给 AHT10
@@ -587,6 +605,8 @@ async fn main(sp: Spawner) {
     loop {
         // 喂独立看门狗
         iwdg.pet();
+        // 实验9 PWM 自动扫描推进 (内部仅在启用扫描时写 CCR)
+        pwm::tick();
 
         // USB MSC 连接状态变化通过 TCP 遥测上报 (UART1 仅保留调试命令行)
         let usb_now = usb_msc::USB_ACTIVE.load(Ordering::Relaxed);
@@ -638,6 +658,8 @@ async fn main(sp: Spawner) {
                 None
             };
             if let Some((b, from_usb)) = next_byte {
+                // 任意命令行输入/执行都视为活动，避免串口操作期间 20s 超时进入待机
+                activity = true;
                 if b == b'\r' || b == b'\n' {
                     if b == b'\n' && last_was_cr {
                         last_was_cr = false;
@@ -664,6 +686,9 @@ async fn main(sp: Spawner) {
                             footer_changed: &mut footer_changed,
                             led_changed: &mut led_changed,
                             from_usb,
+                            flash: &mut internal_flash,
+                            dma: &mut dma_tester,
+                            ir_tx: &mut ir_tx_dev,
                         };
                         shell::execute(&mut ctx, line).await;
                         cmd_len = 0;
@@ -1153,6 +1178,28 @@ async fn main(sp: Spawner) {
                         ),
                     );
                     let _ = net.send(sb.as_bytes());
+                    let irs = ir::status();
+                    let mut eb = LineBuf::new();
+                    let _ = core::fmt::write(
+                        &mut eb,
+                        format_args!(
+                            "$EXP,{},{},{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                            if pwm::enabled() { 1 } else { 0 },
+                            if pwm::sweeping() { 1 } else { 0 },
+                            pwm::ch1(),
+                            pwm::ch2(),
+                            dma_test::last_bytes(),
+                            if dma_test::last_ok() { 1 } else { 0 },
+                            dma_test::last_us(),
+                            if eeprom::valid() { 1 } else { 0 },
+                            dsp::last_us(),
+                            dsp::peak_bin(),
+                            dsp::peak_hz(),
+                            if irs.seen { irs.key as u32 } else { 0 },
+                            ir_tx::count()
+                        ),
+                    );
+                    let _ = net.send(eb.as_bytes());
                 }
             }
             if !boot_tlm_sent {
@@ -1423,6 +1470,7 @@ async fn main(sp: Spawner) {
                 "STANDBY: idle {}s, backlight off, enter Stop2 (RTC 2s slow RGB)",
                 node_cfg.standby_sec
             );
+            pwm::off();
             lcd.set_backlight(false);
             let reason = standby_loop(&mut red, &mut green, &mut blue);
             lcd.set_backlight(true);
