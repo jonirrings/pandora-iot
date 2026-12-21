@@ -90,6 +90,35 @@
 2. 将 DSP 连接到实时 IMU 采样流做振动频谱显示，或增加 PWM 独立调光页面
 3. 保持单一 5V 供电条件下定期复测 USB MSC + CDC 复合设备、WiFi 与低功耗待机
 
+
+## DSP 扩展与 FPU/VFP 指令适用场景
+
+Cortex-M4F 提供两套不同指令，不要混淆：
+
+- **FPU/VFP**：硬件单精度浮点指令，如 `vadd.f32`、`vsub.f32`、`vmul.f32`、`vmla.f32`、`vdiv.f32`、`vsqrt.f32`、`vcvt.*.f32`。
+- **DSP 扩展**：整数 SIMD/MAC/饱和运算，如 `smlad`、`smuad`、`smlal`、`sadd16`、`ssub16`、`ssat`、`usat`、`pkhbt` 等，适合 Q7/Q15/Q31 定点数据。
+- Cortex-M4F 没有 NEON，FPU 只支持单精度 `f32`；`f64` 走软件浮点，性能明显下降。
+
+| 场景 | 更适合 |
+|---|---|
+| IMU 姿态解算、Madgwick、Kalman、传感器融合 | **FPU/VFP** |
+| 浮点 PID/控制算法、复杂系数、三角函数/平方根 | **FPU/VFP** |
+| JPEG IDCT、RGB 归一化、图像算法原型 | **FPU/VFP** |
+| 音频/振动 FFT、f32 FIR/IIR、频谱分析 | **FPU/VFP**（实现简单、动态范围大） |
+| 麦克风/ADC 16-bit 定点音频、Q15 FIR/IIR/均衡/音量/重采样 | **DSP 扩展** |
+| 电机 FOC/Clark-Park、定点 PID/滤波 | **DSP 扩展** |
+| 8-bit/16-bit 图像阈值、颜色转换、均值/卷积滤波 | **DSP 扩展** |
+| 高频中断内的短小实时处理 | **DSP 扩展**更稳妥（无 FPU 上下文保存开销） |
+| SPI/SD/LCD/WiFi/USB/Flash 读写、协议解析、状态机 | 两者收益都不明显，瓶颈在 I/O/DMA/存储带宽 |
+
+注意点：
+
+- **FPU/VFP**：直接写 Rust `f32` 即可，编译器按 `thumbv7em-none-eabihf` 自动生成 VFP 指令；但 `vdiv.f32`/`vsqrt.f32` 延迟较高，且不要在中断/异常里使用浮点，否则会触发 lazy stacking 增加中断延迟。当前固件的 TIM4、IR RX、EXTI、DMA 等 ISR 保持纯整数，主循环/任务里的 DSP/JPEG 使用 FPU。
+- **DSP 扩展**：Q15 数据内存更小、双 16-bit MAC 吞吐高、饱和运算方便，且不引入 FPU 上下文开销；但需要手动设计 Q 格式、缩放、舍入和防溢出，代码可读性/移植性不如浮点。
+- **原版实验 33**：调用 CMSIS-DSP 的 `arm_sin_f32`/`arm_cos_f32`/`arm_cfft_radix4_f32`/`arm_cmplx_mag_f32`，实际执行路径是 FPU/VFP（含 `vsqrt.f32`），没有使用 DSP 扩展整数 SIMD 指令；库中的 q7/q15/q31 定点函数才会使用 DSP 扩展。
+- **本固件实验 33**：`dsp.rs` 是普通 Rust `f32` 源码，编译器自动生成 `vadd/vmul/vmla/vdiv.f32` 等标量 VFP 指令；没有显式内联汇编、CMSIS-DSP 或 DSP 扩展 intrinsics。若需要显式演示 DSP 扩展，可增加 Q15/Q31 的 FIR/点积/FFT 对比实现。
+- 对 I/O 受限的前面实验（PWM、DMA、IR 收发、EEPROM、RTC、LCD 文本、USB/WiFi/Flash 等），FPU/DSP 指令不会带来明显性能提升；应优先用 DMA、缓存、链接脚本/内存布局和算法优化。
+
 ## 开发与硬件注意事项
 
 - 定时器/外设占用：

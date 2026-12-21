@@ -107,7 +107,7 @@
 - 实验 17 DMA（USART1_TX 使用 DMA1_Channel4，存储器→外设，256B 缓冲发送测试并校验 TC）
 - 实验 22 红外发送（PB0 38 kHz NEC 载波，支持地址/键值/重复码；已实测自发自收 `POWER` 帧）
 - 实验 24 内部 Flash EEPROM（应用末尾保留 2KB 页 `0x0807F800`，擦除/奇数对齐双字写入/CRC32/回读校验，支持跨复位保存）
-- 实验 33 DSP（128 点基-2 FFT 查表旋转因子 + 8 抽头 FIR；实测主峰 bin24/1500Hz/3200、FIR dc=100/alt=0）
+- 实验 33 DSP（128 点基-2 FFT 查表旋转因子 + 8 抽头 FIR；实测主峰 bin24/1500Hz/3200、FIR dc=100/alt=0）；Cortex-M4F FPU/VFP 与 DSP 扩展指令的适用场景见 [EXPERIMENTS.md](EXPERIMENTS.md#dsp-扩展与-fpuvfp-指令适用场景)
 - 例程计划与详细进度见 [EXPERIMENTS.md](EXPERIMENTS.md)
 
 ## 遥测与命令行通道
