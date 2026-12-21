@@ -86,6 +86,14 @@ RGB 指示与待机:
     python3 scripts/check_sdcard.py
 （拷贝完成后可对挂载的 TF 卡目录再运行一次：python3 scripts/check_sdcard.py /media/<user>/<card>）
 
+USMART 风格串口命令行 (USART1, 115200 8N1, 回车换行结束):
+  help | status | page <1-10|next|prev>
+  vol <0-33|+|-> | play [n] | pause | stop | next | lastrec
+  rec [start|stop] | led on|off|auto|red|green|blue
+  dac on|off|step | beep [ms] | ntp | ping
+  imu on|off|raw|scaled
+  说明: WK_UP/KEY1 页面动作均可在命令行中触发；文件删除命令计划后续加入。
+
 字库/图片/音频重新生成（字库和图片需要 Pillow，可选）:
     /usr/bin/python3 scripts/gen_unicode_font.py
     /usr/bin/python3 scripts/gen_pictures.py

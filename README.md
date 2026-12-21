@@ -68,6 +68,7 @@
 - 音乐播放（实验 30）：ES8388 (I2C) + SAI1 Block A I2S (PLLSAI2 45.14MHz，44.1kHz/16-bit/立体声)，从 TF 卡流式播放 WAV PCM，支持播放/暂停、自动切下一曲；播放列表为 `AUDIO/TONE.CHORD/STEREO.WAV` + 自动发现的 `AUDIO/REC###.WAV` 录音
 - 录音机（实验 31）：ES8388 差分 MIC 输入 + SAI1 Block B 同步接收 (44.1kHz/16-bit/立体声)，新增 FAT32 文件创建/簇分配/扇区写入/目录更新与 WAV 头回填，保存到 `AUDIO/REC###.WAV`，最长 120 秒；录音结束后可在第 9 页作为曲目播放
 - 遥控器 VOL+/VOL-：调节 ES8388 耳机输出音量 (0..33 级，每步 2 级，-30dB..+3dB)，UP/DOWN/LEFT/RIGHT 翻页
+- USMART 风格串口命令行（实验 11）：USART1 115200 (PA9 TX / PA10 RX)，中断环形缓冲接收；支持 `help`/`status`/`page`/`vol`/`play`/`pause`/`stop`/`next`/`lastrec`/`rec`/`led`/`dac`/`beep`/`ntp`/`ping`/`imu` 等命令，可在不重编译的情况下调试状态和页面动作；文件系统删除命令留待后续扩展
 - 10 页界面与双按键动作（KEY0/KEY2 保持翻页）：
   1. IMU：六轴/温度数据；KEY1 开关 `$IMU` 遥测；WK_UP 切换原始值 RAW / 物理单位 SCALED (mg, dps)
   2. SYS：外设/TF/配置/WiFi 固件/RGB/遥测/复位源；KEY1 开关 RGB LED；WK_UP 循环 LED 模式 AUTO/RED/GREEN/BLUE

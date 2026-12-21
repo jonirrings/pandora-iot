@@ -10,10 +10,10 @@
 
 ## 总体进度
 
-- 官方 1–36 例程：**28 个完成，0 个部分完成，7 个未开始，1 个跳过**
+- 官方 1–36 例程：**29 个完成，0 个部分完成，6 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 327 KB`、`data ≈ 1.5 KB`、`bss ≈ 76.7 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 351 KB`、`data ≈ 1.5 KB`、`bss ≈ 77 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -32,7 +32,7 @@
 | 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
 | 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
 | 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，10 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
-| 11 | USMART 调试组件 | ⬜ | 计划基于串口实现函数/变量命令 |
+| 11 | USMART 调试组件 | ✅ | USART1 115200 双向串口，中断环形接收缓冲 + 文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)，可实时查询/控制页面动作与音频；文件删除命令后续扩展 |
 | 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
 | 13 | 硬件随机数 | ✅ | RNG 生成 TCP 随机种子 |
 | 14 | 待机唤醒 | ✅ | STOP2 实现（非硬件 Standby），RTC 2s 慢闪 RGB；KEY/WK_UP/IR POWER 唤醒 |
@@ -72,6 +72,7 @@
 - 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作内存放未使用的 32KB SRAM2，主机端与 PIL 解码平均误差约 2–4/255
 - 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲与 PCM 转换缓冲复用 SRAM2 0x10004100..0x10008000；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
 - 界面：新增页面使用英文标签；顶部页码右对齐适配两位数；页脚两行 (`K1` / `WK_UP`)；内容区 y24..205
+- USMART 命令行：中断接收环形缓冲 (256B) 避免 50ms 轮询丢字节；命令在 main 主循环解析，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示；USART1 RX=PA10 上拉
 - WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
 - 掉电/复位诊断：USART1 输出 `$BOOT,flags=...` 复位源标志
 - 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
@@ -92,7 +93,6 @@
 4. DMA 实验（实验 17，避开 DMA2_CH4）
 5. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
 6. 内部 Flash 模拟 EEPROM（实验 24）
-7. USMART 调试组件（实验 11，可基于 USART1/USB CDC 做命令调试）
 
 ## 开发与硬件注意事项
 
@@ -105,7 +105,7 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 328KB，余量约 120KB）；串口 IAP 使用 USART1 PA9/PA10 115200
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 352KB，余量约 96KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200
 - Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 324 KB/448 KB，主 SRAM 剩余约 18 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存

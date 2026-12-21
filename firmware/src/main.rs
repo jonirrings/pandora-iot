@@ -11,10 +11,10 @@ use embassy_stm32::dac::{Ch1, DacChannel, Value};
 use embassy_stm32::exti::ExtiInput;
 use embassy_stm32::interrupt::Priority;
 use embassy_stm32::interrupt::typelevel::{
-    Handler, Interrupt, EXTI1, EXTI9_5, EXTI15_10, RTC_WKUP, TIM2, TIM4, TIM7,
+    Handler, Interrupt, EXTI1, EXTI9_5, EXTI15_10, RTC_WKUP, TIM2, TIM4, TIM7, USART1,
 };
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
-use embassy_stm32::mode::Async;
+use embassy_stm32::mode::{Async, Blocking};
 use embassy_stm32::rcc::{
     Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv,
     PllRDiv, PllSource, Sysclk,
@@ -26,7 +26,7 @@ use embassy_stm32::wdg::{IndependentWatchdog, WindowWatchdog};
 use embassy_stm32::sdmmc::{Config as SdmmcConfig, Sdmmc};
 use embassy_stm32::spi::{Config as SpiConfig, Spi};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::usart::{Config as UartConfig, UartTx};
+use embassy_stm32::usart::{Config as UartConfig, Uart, UartTx};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use embassy_sync::signal::Signal;
@@ -36,6 +36,7 @@ mod aht10;
 mod ap3216c;
 mod audio;
 mod config;
+mod console;
 mod es8388;
 mod fat32;
 mod font;
@@ -53,6 +54,168 @@ mod w25q128;
 mod wiced;
 
 use static_cell::StaticCell;
+
+#[derive(Clone, Copy)]
+enum ConsoleCmd {
+    Help,
+    Status,
+    Page(u8),
+    NextPage,
+    PrevPage,
+    VolSet(u8),
+    VolStep(i8),
+    Play(u8),
+    Pause,
+    Stop,
+    NextTrack,
+    LastRec,
+    RecStart,
+    RecStop,
+    RecToggle,
+    LedOn,
+    LedOff,
+    LedMode(u8),
+    DacOn,
+    DacOff,
+    DacStep,
+    Beep(u32),
+    Ntp,
+    Ping,
+    ImuTelem(bool),
+    ImuScaled(bool),
+    Unknown,
+}
+
+fn parse_uint(s: &str) -> Option<u32> {
+    if s.is_empty() || s.len() > 5 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &b in s.as_bytes() {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as u32;
+    }
+    Some(v)
+}
+
+fn parse_console_cmd(line: &str) -> ConsoleCmd {
+    let mut it = line.split_whitespace();
+    let cmd = it.next().unwrap_or("");
+    let arg = it.next().unwrap_or("");
+    if cmd.eq_ignore_ascii_case("help") || cmd.eq_ignore_ascii_case("?") {
+        ConsoleCmd::Help
+    } else if cmd.eq_ignore_ascii_case("status") {
+        ConsoleCmd::Status
+    } else if cmd.eq_ignore_ascii_case("page") {
+        if arg.eq_ignore_ascii_case("next") {
+            ConsoleCmd::NextPage
+        } else if arg.eq_ignore_ascii_case("prev") {
+            ConsoleCmd::PrevPage
+        } else if let Some(n) = parse_uint(arg) {
+            if (1..=PAGE_COUNT as u32).contains(&n) {
+                ConsoleCmd::Page((n - 1) as u8)
+            } else {
+                ConsoleCmd::Unknown
+            }
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("next") {
+        ConsoleCmd::NextPage
+    } else if cmd.eq_ignore_ascii_case("prev") {
+        ConsoleCmd::PrevPage
+    } else if cmd.eq_ignore_ascii_case("vol") || cmd.eq_ignore_ascii_case("volume") {
+        if arg == "+" {
+            ConsoleCmd::VolStep(2)
+        } else if arg == "-" {
+            ConsoleCmd::VolStep(-2)
+        } else if let Some(n) = parse_uint(arg) {
+            ConsoleCmd::VolSet(n.min(33) as u8)
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("play") {
+        if arg.is_empty() {
+            ConsoleCmd::Play(255)
+        } else if let Some(n) = parse_uint(arg) {
+            if n >= 1 && n <= 64 {
+                ConsoleCmd::Play((n - 1) as u8)
+            } else {
+                ConsoleCmd::Unknown
+            }
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("pause") {
+        ConsoleCmd::Pause
+    } else if cmd.eq_ignore_ascii_case("stop") {
+        ConsoleCmd::Stop
+    } else if cmd.eq_ignore_ascii_case("track") && arg.eq_ignore_ascii_case("next") {
+        ConsoleCmd::NextTrack
+    } else if cmd.eq_ignore_ascii_case("lastrec") || cmd.eq_ignore_ascii_case("last") {
+        ConsoleCmd::LastRec
+    } else if cmd.eq_ignore_ascii_case("rec") {
+        if arg.eq_ignore_ascii_case("start") {
+            ConsoleCmd::RecStart
+        } else if arg.eq_ignore_ascii_case("stop") {
+            ConsoleCmd::RecStop
+        } else {
+            ConsoleCmd::RecToggle
+        }
+    } else if cmd.eq_ignore_ascii_case("led") {
+        if arg.eq_ignore_ascii_case("on") {
+            ConsoleCmd::LedOn
+        } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("0") {
+            ConsoleCmd::LedOff
+        } else if arg.eq_ignore_ascii_case("auto") || arg.eq_ignore_ascii_case("0") {
+            ConsoleCmd::LedMode(0)
+        } else if arg.eq_ignore_ascii_case("red") || arg.eq_ignore_ascii_case("1") {
+            ConsoleCmd::LedMode(1)
+        } else if arg.eq_ignore_ascii_case("green") || arg.eq_ignore_ascii_case("2") {
+            ConsoleCmd::LedMode(2)
+        } else if arg.eq_ignore_ascii_case("blue") || arg.eq_ignore_ascii_case("3") {
+            ConsoleCmd::LedMode(3)
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else if cmd.eq_ignore_ascii_case("dac") {
+        if arg.eq_ignore_ascii_case("on") {
+            ConsoleCmd::DacOn
+        } else if arg.eq_ignore_ascii_case("off") {
+            ConsoleCmd::DacOff
+        } else {
+            ConsoleCmd::DacStep
+        }
+    } else if cmd.eq_ignore_ascii_case("beep") {
+        let ms = parse_uint(arg).unwrap_or(120).clamp(10, 5000);
+        ConsoleCmd::Beep(ms)
+    } else if cmd.eq_ignore_ascii_case("ntp") {
+        ConsoleCmd::Ntp
+    } else if cmd.eq_ignore_ascii_case("ping") {
+        ConsoleCmd::Ping
+    } else if cmd.eq_ignore_ascii_case("imu") {
+        if arg.eq_ignore_ascii_case("on") || arg.eq_ignore_ascii_case("1") {
+            ConsoleCmd::ImuTelem(true)
+        } else if arg.eq_ignore_ascii_case("off") || arg.eq_ignore_ascii_case("0") {
+            ConsoleCmd::ImuTelem(false)
+        } else if arg.eq_ignore_ascii_case("scaled") {
+            ConsoleCmd::ImuScaled(true)
+        } else if arg.eq_ignore_ascii_case("raw") {
+            ConsoleCmd::ImuScaled(false)
+        } else {
+            ConsoleCmd::Unknown
+        }
+    } else {
+        ConsoleCmd::Unknown
+    }
+}
+
+fn console_reply(uart: &mut UartTx<'static, Blocking>, s: &str) {
+    let _ = uart.blocking_write(s.as_bytes());
+    let _ = uart.blocking_write(b"\r\n");
+}
 
 // AP6181 的 SDMMC1 驱动需要 'static 生命周期以便 WICED 同步回调中使用
 static SDMMC_CELL: StaticCell<Sdmmc<'static>> = StaticCell::new();
@@ -105,6 +268,16 @@ embassy_stm32::bind_interrupts!(struct KeyIrqs {
 // 硬件随机数 RNG
 embassy_stm32::bind_interrupts!(struct RngIrqs {
     RNG => embassy_stm32::rng::InterruptHandler<embassy_stm32::peripherals::RNG>;
+});
+
+struct ConsoleUartHandler;
+impl Handler<USART1> for ConsoleUartHandler {
+    unsafe fn on_interrupt() {
+        unsafe { console::on_irq() };
+    }
+}
+embassy_stm32::bind_interrupts!(struct ConsoleIrqs {
+    USART1 => ConsoleUartHandler;
 });
 
 use aht10::Aht10;
@@ -2197,8 +2370,9 @@ async fn main(sp: Spawner) {
     defmt::info!("TIM4 1Hz interrupt started");
 
     // 串口遥测: USART1 TX (PA9), 115200 8N1 -> USB-TTL (CH340 /dev/ttyUSB0) 或经 USART1 跳帽接 ST-Link VCP
-    let uart_cfg = UartConfig::default(); // baudrate = 115200
-    let mut uart = match UartTx::new_blocking(p.USART1, p.PA9, uart_cfg) {
+    let mut uart_cfg = UartConfig::default(); // baudrate = 115200
+    uart_cfg.rx_pull = Pull::Up;
+    let uart = match Uart::new_blocking(p.USART1, p.PA10, p.PA9, uart_cfg) {
         Ok(u) => u,
         Err(_) => {
             defmt::error!("USART1 init failed");
@@ -2207,7 +2381,9 @@ async fn main(sp: Spawner) {
             }
         }
     };
-    defmt::info!("USART1 telemetry ready at 115200");
+    let (mut uart, _uart_rx) = uart.split();
+    console::init();
+    defmt::info!("USART1 telemetry + USMART console ready at 115200 (RX=PA10 TX=PA9)");
     {
         let f = BOOT_RESET_FLAGS.load(Ordering::Relaxed);
         let mut lb = LineBuf::new();
@@ -2533,6 +2709,8 @@ async fn main(sp: Spawner) {
     let mut wake_suppress: u8 = 0;
     let mut last_usb_active = false;
     let mut img_load_needed = false;
+    let mut cmd_buf = [0u8; 96];
+    let mut cmd_len = 0usize;
     loop {
         // 喂独立看门狗
         iwdg.pet();
@@ -2575,6 +2753,226 @@ async fn main(sp: Spawner) {
         let mut page_changed = false;
         let mut led_changed = false;
         let mut footer_changed = false;
+
+        // USMART 风格串口命令行 (USART1 RX/TX 115200，ISR 环形缓冲，回车执行)
+        for _ in 0..64 {
+            if let Some(b) = console::poll_byte() {
+                    if b == b'\r' || b == b'\n' {
+                        if cmd_len > 0 {
+                            let line = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
+                            defmt::info!("USMART: {}", line);
+                            let cmd = parse_console_cmd(line);
+                            match cmd {
+                                ConsoleCmd::Help => {
+                                    console_reply(&mut uart, "USMART commands:");
+                                    console_reply(&mut uart, " help | status | page <1-10|next|prev>");
+                                    console_reply(&mut uart, " vol <0-33|+|-> | play [n] | pause | stop | next | lastrec");
+                                    console_reply(&mut uart, " rec [start|stop] | led on|off|auto|red|green|blue");
+                                    console_reply(&mut uart, " dac on|off|step | beep [ms] | ntp | ping");
+                                    console_reply(&mut uart, " imu on|off|raw|scaled");
+                                }
+                                ConsoleCmd::Status => {
+                                    let mut lb = LineBuf::new();
+                                    let _ = core::fmt::write(
+                                        &mut lb,
+                                        format_args!(
+                                            "page={}/{} vol={} audio={} sd={}",
+                                            page + 1,
+                                            PAGE_COUNT,
+                                            AUDIO_VOLUME.load(Ordering::Relaxed),
+                                            audio::state(),
+                                            if info.sd_ok { 1 } else { 0 }
+                                        ),
+                                    );
+                                    console_reply(&mut uart, lb.as_str());
+                                }
+                                ConsoleCmd::Page(t) => {
+                                    request_page(&mut page, &mut page_changed, t);
+                                    footer_changed = true;
+                                }
+                                ConsoleCmd::NextPage => {
+                                    let t = (page + 1) % PAGE_COUNT;
+                                    request_page(&mut page, &mut page_changed, t);
+                                    footer_changed = true;
+                                }
+                                ConsoleCmd::PrevPage => {
+                                    let t = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
+                                    request_page(&mut page, &mut page_changed, t);
+                                    footer_changed = true;
+                                }
+                                ConsoleCmd::VolSet(v) => {
+                                    AUDIO_VOLUME.store(v.min(33), Ordering::Relaxed);
+                                    let _ = es8388::set_volume(&mut i2c, v.min(33));
+                                    footer_changed = true;
+                                    if page == PAGE_PLAY {
+                                        draw_play_volume(&mut lcd);
+                                    }
+                                    console_reply(&mut uart, "OK vol");
+                                }
+                                ConsoleCmd::VolStep(d) => {
+                                    adjust_volume(&mut i2c, d);
+                                    footer_changed = true;
+                                    if page == PAGE_PLAY {
+                                        draw_play_volume(&mut lcd);
+                                    }
+                                    console_reply(&mut uart, "OK vol");
+                                }
+                                ConsoleCmd::Play(t) => {
+                                    let st = audio::state();
+                                    if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED || st == audio::STATE_RECORDING {
+                                        let _ = audio::send(audio::AudioCmd::Stop);
+                                    }
+                                    if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                                        let track = if t == 255 { audio::track() } else { t };
+                                        let _ = audio::send(audio::AudioCmd::StartPlay(track));
+                                        console_reply(&mut uart, "OK play");
+                                    } else {
+                                        console_reply(&mut uart, "ERR es8388");
+                                    }
+                                }
+                                ConsoleCmd::Pause => {
+                                    let _ = audio::send(audio::AudioCmd::TogglePause);
+                                    console_reply(&mut uart, "OK pause-toggle");
+                                }
+                                ConsoleCmd::Stop => {
+                                    if audio::state() == audio::STATE_RECORDING {
+                                        let _ = audio::send(audio::AudioCmd::StopRecord);
+                                    } else {
+                                        let _ = audio::send(audio::AudioCmd::Stop);
+                                    }
+                                    console_reply(&mut uart, "OK stop");
+                                }
+                                ConsoleCmd::NextTrack => {
+                                    let _ = audio::send(audio::AudioCmd::NextTrack);
+                                    console_reply(&mut uart, "OK next");
+                                }
+                                ConsoleCmd::LastRec => {
+                                    if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                                        let _ = audio::send(audio::AudioCmd::StartPlayLastRecord);
+                                        console_reply(&mut uart, "OK lastrec");
+                                    } else {
+                                        console_reply(&mut uart, "ERR es8388");
+                                    }
+                                }
+                                ConsoleCmd::RecStart | ConsoleCmd::RecStop | ConsoleCmd::RecToggle => {
+                                    let st = audio::state();
+                                    let start = match cmd {
+                                        ConsoleCmd::RecStart => true,
+                                        ConsoleCmd::RecStop => false,
+                                        _ => st != audio::STATE_RECORDING,
+                                    };
+                                    if start {
+                                        if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED || st == audio::STATE_RECORDING {
+                                            let _ = audio::send(audio::AudioCmd::Stop);
+                                        }
+                                        if es8388::configure_record(&mut i2c) {
+                                            let _ = audio::send(audio::AudioCmd::StartRecord);
+                                            console_reply(&mut uart, "OK rec start");
+                                        } else {
+                                            console_reply(&mut uart, "ERR es8388");
+                                        }
+                                    } else {
+                                        let _ = audio::send(audio::AudioCmd::StopRecord);
+                                        console_reply(&mut uart, "OK rec stop");
+                                    }
+                                }
+                                ConsoleCmd::LedOn | ConsoleCmd::LedOff => {
+                                    let on = matches!(cmd, ConsoleCmd::LedOn);
+                                    LED_ENABLED.store(on, Ordering::Relaxed);
+                                    apply_rgb(&mut red, &mut green, &mut blue, on, LED_MODE.load(Ordering::Relaxed));
+                                    led_changed = true;
+                                    footer_changed = true;
+                                    console_reply(&mut uart, if on { "OK led on" } else { "OK led off" });
+                                }
+                                ConsoleCmd::LedMode(m) => {
+                                    LED_MODE.store(m, Ordering::Relaxed);
+                                    apply_rgb(&mut red, &mut green, &mut blue, LED_ENABLED.load(Ordering::Relaxed), m);
+                                    led_changed = true;
+                                    footer_changed = true;
+                                    console_reply(&mut uart, "OK led mode");
+                                }
+                                ConsoleCmd::DacOn | ConsoleCmd::DacOff => {
+                                    let on = matches!(cmd, ConsoleCmd::DacOn);
+                                    DAC_ENABLED.store(on, Ordering::Relaxed);
+                                    if !on {
+                                        dac.set(Value::Bit12Right(0));
+                                        DAC_LAST.store(0, Ordering::Relaxed);
+                                    }
+                                    footer_changed = true;
+                                    if page == PAGE_DIAG {
+                                        update_diag_dynamic(&mut lcd);
+                                    }
+                                    console_reply(&mut uart, if on { "OK dac on" } else { "OK dac off" });
+                                }
+                                ConsoleCmd::DacStep => {
+                                    if DAC_ENABLED.load(Ordering::Relaxed) {
+                                        let dv = (DAC_LAST.load(Ordering::Relaxed) + 512) & 0xFFF;
+                                        dac.set(Value::Bit12Right(dv as u16));
+                                        DAC_LAST.store(dv, Ordering::Relaxed);
+                                        if page == PAGE_DIAG {
+                                            update_diag_dynamic(&mut lcd);
+                                        }
+                                        console_reply(&mut uart, "OK dac step");
+                                    } else {
+                                        console_reply(&mut uart, "ERR dac off");
+                                    }
+                                }
+                                ConsoleCmd::Beep(ms) => {
+                                    if trigger_beep_ms(ms) {
+                                        console_reply(&mut uart, "OK beep");
+                                    } else {
+                                        console_reply(&mut uart, "ERR beeping");
+                                    }
+                                }
+                                ConsoleCmd::Ntp => {
+                                    if let Some(net) = net_stack.as_deref_mut() {
+                                        net.request_ntp_sync();
+                                        console_reply(&mut uart, "OK ntp");
+                                    } else {
+                                        console_reply(&mut uart, "ERR net not ready");
+                                    }
+                                }
+                                ConsoleCmd::Ping => {
+                                    if let Some(net) = net_stack.as_deref_mut() {
+                                        let ok = net.send(b"$PING\r\n");
+                                        net.poll();
+                                        console_reply(&mut uart, if ok { "OK ping sent" } else { "ERR tcp not connected" });
+                                    } else {
+                                        console_reply(&mut uart, "ERR net not ready");
+                                    }
+                                }
+                                ConsoleCmd::ImuTelem(on) => {
+                                    IMU_TELEMETRY_ENABLED.store(on, Ordering::Relaxed);
+                                    footer_changed = true;
+                                    console_reply(&mut uart, if on { "OK imu telemetry on" } else { "OK imu telemetry off" });
+                                }
+                                ConsoleCmd::ImuScaled(sc) => {
+                                    IMU_SCALED.store(sc, Ordering::Relaxed);
+                                    footer_changed = true;
+                                    console_reply(&mut uart, if sc { "OK imu scaled" } else { "OK imu raw" });
+                                }
+                                ConsoleCmd::Unknown => {
+                                    console_reply(&mut uart, "ERR unknown cmd (help)");
+                                }
+                            }
+                            cmd_len = 0;
+                        }
+                    } else if b == 8 || b == 127 {
+                        if cmd_len > 0 {
+                            cmd_len -= 1;
+                        }
+                    } else if cmd_len < cmd_buf.len() {
+                        cmd_buf[cmd_len] = b;
+                        cmd_len += 1;
+                    }
+            } else {
+                break;
+            }
+        }
+        if cmd_len > 0 {
+            activity = true;
+        }
+
         if kev & 1 != 0 {
             let target = (page + 1) % PAGE_COUNT;
             request_page(&mut page, &mut page_changed, target);
