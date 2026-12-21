@@ -11,6 +11,11 @@ Linux 下格式化为 FAT32 (会清空卡上所有数据):
 复制到 TF 卡根目录:
 1. wifi_image_1.0.rbl  — AP6181 (BCM43362) WiFi 固件镜像 (212608 字节)
 2. pandora.cfg         — 节点配置
+3. SYSTEM/FONT/FONT16_U.BIN — UTF-8/Unicode 16x16 中文点阵字库 (828,416 字节)
+                                 格式见 SYSTEM/FONT/README.txt
+4. PICTURE/*.BMP / *.JPG    — 240x240 图片显示实验资源
+                                 含 COLOR_BARS.BMP / PANDORA.BMP / PANDORA.JPG
+                                 支持 24-bit BMP 与基线 JPEG (SOF0, ≤32KB)
 
 pandora.cfg 字段:
 - wifi_ssid / wifi_pass         WiFi 名称和密码 (2.4GHz, WPA2)
@@ -59,11 +64,19 @@ RGB 指示与待机:
 - 第 4 页 ENV : KEY1 开关 DAC 阶梯输出
 - 第 5 页 IR  : KEY1 清空红外接收统计
 - 第 6 页 BUZZ: KEY1 短响蜂鸣器 120ms
-- KEY0=下一页, KEY2=上一页；遥控器按键翻页/开关 LED 保持原有映射
+- 第 7 页 汉字: KEY1 切换配色/高亮样式 (UTF-8/Unicode 16x16 点阵字库)
+- 第 8 页 图片: KEY1 切换下一张图片 (PANDORA.BMP / PANDORA.JPG / COLOR_BARS.BMP)
+- KEY0=下一页, KEY2=上一页；遥控器数字键 1..8 直接跳转对应页面，UP/DOWN 翻页
 
-固件启动或运行中插入 TF 卡时会自动读取 pandora.cfg，并比较/刷写
-wifi_image_1.0.rbl 到 W25Q128 的 0x180000 分区。
+固件启动或运行中插入 TF 卡时会自动读取 pandora.cfg，并比较/刷写:
+- wifi_image_1.0.rbl -> W25Q128 0x180000 分区 (约 1MB 起始于 0x180000)
+- SYSTEM/FONT/FONT16_U.BIN -> W25Q128 0x200000 分区 (1MB 字库分区)
+字库刷写后会校验头部并设置 font_zh 就绪标志；第 7 页显示“字库: 正常/缺失”。
 
 复制前可在电脑上运行:
     python3 scripts/check_sdcard.py
 （拷贝完成后可对挂载的 TF 卡目录再运行一次：python3 scripts/check_sdcard.py /media/<user>/<card>）
+
+字库/图片重新生成（需要 Pillow，可选）:
+    /usr/bin/python3 scripts/gen_unicode_font.py
+    /usr/bin/python3 scripts/gen_pictures.py

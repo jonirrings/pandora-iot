@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, Ordering};
 
 use embassy_executor::{InterruptExecutor, Spawner};
@@ -35,11 +37,14 @@ mod ap3216c;
 mod config;
 mod fat32;
 mod font;
+mod font_zh;
 mod i2c_bitbang;
 mod icm20608;
 mod ir;
+mod jpeg;
 mod lcd;
 mod net;
+mod picture;
 mod sd_card;
 mod usb_msc;
 mod w25q128;
@@ -107,8 +112,8 @@ use fat32::Fat32;
 use i2c_bitbang::BitI2c;
 use icm20608::Icm20608;
 use lcd::{
-    Lcd, COLOR_BLACK, COLOR_CYAN, COLOR_GREEN, COLOR_HEADER_BG, COLOR_RED, COLOR_WHITE,
-    COLOR_YELLOW,
+    Lcd, COLOR_BLACK, COLOR_CYAN, COLOR_GREEN, COLOR_HEADER_BG, COLOR_MAGENTA, COLOR_RED,
+    COLOR_WHITE, COLOR_YELLOW,
     LCD_HEIGHT, LCD_WIDTH,
 };
 use sd_card::SdCard;
@@ -123,13 +128,22 @@ fn defmt_panic() -> ! {
     panic_probe::hard_fault()
 }
 
-const PAGE_COUNT: u8 = 6;
+const PAGE_COUNT: u8 = 8;
 const PAGE_IMU: u8 = 0;
 const PAGE_SYS: u8 = 1;
 const PAGE_NET: u8 = 2;
 const PAGE_DIAG: u8 = 3;
 const PAGE_IR: u8 = 4;
 const PAGE_BUZZ: u8 = 5;
+const PAGE_ZH: u8 = 6;
+const PAGE_IMG: u8 = 7;
+static ZH_STYLE: AtomicU8 = AtomicU8::new(0);
+static IMG_INDEX: AtomicU8 = AtomicU8::new(0);
+const IMG_PATHS: [&str; 3] = [
+    "PICTURE/PANDORA.BMP",
+    "PICTURE/PANDORA.JPG",
+    "PICTURE/COLOR_BARS.BMP",
+];
 
 /// RGB 指示灯开关 (SYS 页 KEY1 / 遥控 POWER 控制)
 static LED_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -845,6 +859,14 @@ fn draw_footer(lcd: &mut Lcd, page: u8) {
             let _ = core::fmt::write(&mut lb, format_args!("K1:BEEP 120ms"));
             COLOR_YELLOW
         }
+        PAGE_ZH => {
+            let _ = core::fmt::write(&mut lb, format_args!("K1:COLOR"));
+            COLOR_YELLOW
+        }
+        PAGE_IMG => {
+            let _ = core::fmt::write(&mut lb, format_args!("K1:NEXT IMG"));
+            COLOR_YELLOW
+        }
         _ => {
             let _ = core::fmt::write(&mut lb, format_args!("K1:--"));
             COLOR_CYAN
@@ -1391,6 +1413,44 @@ fn draw_buzz_page(lcd: &mut Lcd) {
     lcd.show_string(120, Y[7], "no auto beep", COLOR_GREEN, COLOR_BLACK);
 }
 
+const ZH_ROW_Y: [u16; 8] = [28, 50, 72, 94, 116, 138, 160, 182];
+
+/// 页面 7: 汉字显示实验 (UTF-8 / Unicode 16x16 点阵)
+fn draw_zh_page(lcd: &mut Lcd) {
+    let style = ZH_STYLE.load(Ordering::Relaxed);
+    let c1 = if style == 0 { COLOR_YELLOW } else { COLOR_MAGENTA };
+    let c2 = if style == 0 { COLOR_CYAN } else { COLOR_GREEN };
+    lcd.show_string(8, ZH_ROW_Y[0], "汉字显示实验", c1, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[1], "UTF-8 / Unicode 字库", c2, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[2], "正点原子 潘多拉", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[3], "STM32L475VE 开发板", COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[4], "你好，世界！", COLOR_MAGENTA, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[5], "汉字点阵 16x16", COLOR_CYAN, COLOR_BLACK);
+    let (font_txt, font_col) = if font_zh::ready() {
+        ("字库: 正常", COLOR_GREEN)
+    } else {
+        ("字库: 缺失", COLOR_RED)
+    };
+    lcd.show_string(8, ZH_ROW_Y[6], font_txt, font_col, COLOR_BLACK);
+    lcd.show_string(
+        8,
+        ZH_ROW_Y[7],
+        if style == 0 { "样式: 默认" } else { "样式: 高亮" },
+        COLOR_YELLOW,
+        COLOR_BLACK,
+    );
+}
+
+/// 页面 8: 图片显示实验占位画面 (实际 BMP/JPEG 由主循环异步从 TF 卡读取并满屏绘制)
+fn draw_img_page_wait(lcd: &mut Lcd) {
+    let idx = IMG_INDEX.load(Ordering::Relaxed) as usize % IMG_PATHS.len();
+    lcd.show_string(8, 48, "图片显示实验", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 78, "读取 TF 卡图片...", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 108, IMG_PATHS[idx], COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 138, "240x240 BMP/JPEG", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 168, "KEY1: 下一张图片", COLOR_GREEN, COLOR_BLACK);
+}
+
 fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
     // 清除内容区 (标题栏与页脚之间)
     lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
@@ -1401,6 +1461,8 @@ fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: 
         PAGE_DIAG => draw_diag_page(lcd),
         PAGE_IR => draw_ir_page(lcd),
         PAGE_BUZZ => draw_buzz_page(lcd),
+        PAGE_ZH => draw_zh_page(lcd),
+        PAGE_IMG => draw_img_page_wait(lcd),
         _ => {}
     }
 }
@@ -1446,7 +1508,7 @@ fn flash_matches_file(
     }
 }
 
-/// 把 TF 卡文件 [skip, skip+len) 写入 W25Q128 的 wifi_image 分区
+/// 把 TF 卡文件 [skip, skip+len) 写入 W25Q128 指定 Flash 分区
 fn flash_write_file(
     flash: &mut W25q128,
     fs: &Fat32,
@@ -1454,8 +1516,8 @@ fn flash_write_file(
     file: fat32::FileEntry,
     skip: u32,
     len: u32,
+    base: u32,
 ) -> bool {
-    let base = wiced::WIFI_IMG_FLASH_ADDR;
     let mut a = 0u32;
     while a < len {
         flash.erase_sector(base + a);
@@ -1549,6 +1611,47 @@ fn handle_sd_mounted(
         defmt::warn!("TF cfg: pandora.cfg not found");
     }
 
+    // Unicode 16x16 中文字库: SYSTEM/FONT/FONT16_U.BIN -> W25Q128 0x200000 (1MB 分区)
+    {
+        let font_file = fs.find_path(sd, "SYSTEM/FONT/FONT16_U.BIN");
+        match font_file {
+            None => {
+                defmt::warn!("TF font: SYSTEM/FONT/FONT16_U.BIN not found");
+            }
+            Some(ff) => {
+                let mut hdr = [0u8; 32];
+                if fs.read_file_into(sd, ff, &mut hdr) != Some(32)
+                    || !font_zh::validate_header(&hdr, ff.size)
+                {
+                    defmt::warn!("TF font: invalid PFNT header/size={}", ff.size);
+                } else {
+                    let glyph_count = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+                    let glyph_offset = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+                    let total = glyph_offset + glyph_count * 32;
+                    let mut fhdr = [0u8; 32];
+                    flash.read(font_zh::FONT_FLASH_ADDR, &mut fhdr);
+                    if fhdr == hdr {
+                        defmt::info!("TF font: W25Q128 @0x200000 already up-to-date");
+                    } else {
+                        defmt::info!("TF font: flashing {} bytes to W25Q128 @0x200000...", total);
+                        if flash_write_file(flash, &fs, sd, ff, 0, total, font_zh::FONT_FLASH_ADDR) {
+                            let mut vh = [0u8; 32];
+                            flash.read(font_zh::FONT_FLASH_ADDR, &mut vh);
+                            if vh == hdr {
+                                defmt::info!("TF font: flash verify OK");
+                            } else {
+                                defmt::error!("TF font: flash verify mismatch");
+                            }
+                        } else {
+                            defmt::error!("TF font: write failed");
+                        }
+                    }
+                }
+            }
+        }
+        defmt::info!("font_zh probe -> ready={}", font_zh::probe());
+    }
+
     // WiFi 固件镜像 (支持长文件名 wifi_image_1.0.rbl 和 8.3 短名 wifi_img.rbl)
     let file = fs
         .find_file(sd, "wifi_image_1.0.rbl")
@@ -1584,7 +1687,7 @@ fn handle_sd_mounted(
         }
         Ok(false) => {
             defmt::info!("TF FW: flashing {} bytes to W25Q128 @0x180000...", img_size);
-            if !flash_write_file(flash, &fs, sd, file, 96, img_size) {
+            if !flash_write_file(flash, &fs, sd, file, 96, img_size, wiced::WIFI_IMG_FLASH_ADDR) {
                 info.fw_status = FW_ERROR;
                 defmt::error!("TF FW: write failed");
                 return;
@@ -1614,6 +1717,30 @@ fn refresh_sd_ui(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_
         PAGE_NET => draw_page(lcd, PAGE_NET, info, cfg, led_on),
         _ => {}
     }
+}
+
+async fn show_image_page(
+    lcd: &mut Lcd,
+    sd_mutex: &'static SdMutex,
+    rtc: &RtcTimeProvider,
+    page: u8,
+) -> bool {
+    let idx = IMG_INDEX.load(Ordering::Relaxed) as usize % IMG_PATHS.len();
+    let path = IMG_PATHS[idx];
+    let ok = {
+        let mut sd = sd_mutex.lock().await;
+        picture::draw_image(&mut sd, lcd, path)
+    };
+    draw_header(lcd, page, rtc);
+    draw_footer(lcd, page);
+    if !ok {
+        lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
+        lcd.show_string(12, 62, "图片显示失败", COLOR_RED, COLOR_BLACK);
+        lcd.show_string(12, 92, path, COLOR_YELLOW, COLOR_BLACK);
+        lcd.show_string(12, 122, "请检查 TF 卡与 PICTURE 目录", COLOR_CYAN, COLOR_BLACK);
+        draw_footer(lcd, page);
+    }
+    ok
 }
 
 #[embassy_executor::main]
@@ -1812,6 +1939,7 @@ async fn main(sp: Spawner) {
     let fid = flash.read_id();
     let flash_ok = fid == [0xEF, 0x40, 0x18];
     defmt::info!("flash jedec: {=u8:#x} {=u8:#x} {=u8:#x}", fid[0], fid[1], fid[2]);
+    defmt::info!("font_zh probe (boot) -> ready={}", font_zh::probe());
     {
         let mut hdr_pre = [0u8; 8];
         flash.read(0x180000, &mut hdr_pre);
@@ -2092,6 +2220,7 @@ async fn main(sp: Spawner) {
     let mut last_wkup: u32 = 0;
     let mut wake_suppress: u8 = 0;
     let mut last_usb_active = false;
+    let mut img_load_needed = false;
     loop {
         // 喂独立看门狗
         iwdg.pet();
@@ -2191,6 +2320,20 @@ async fn main(sp: Spawner) {
                         defmt::info!("KEY1: BEEP 120ms trigger");
                     }
                 }
+                PAGE_ZH => {
+                    let s = ZH_STYLE.load(Ordering::Relaxed) ^ 1;
+                    ZH_STYLE.store(s, Ordering::Relaxed);
+                    defmt::info!("KEY1: ZH style -> {}", s);
+                    if page == PAGE_ZH {
+                        draw_zh_page(&mut lcd);
+                    }
+                }
+                PAGE_IMG => {
+                    let idx = (IMG_INDEX.load(Ordering::Relaxed) + 1) % IMG_PATHS.len() as u8;
+                    IMG_INDEX.store(idx, Ordering::Relaxed);
+                    img_load_needed = true;
+                    defmt::info!("KEY1: image index -> {}", idx as u32);
+                }
                 _ => {}
             }
         }
@@ -2260,6 +2403,14 @@ async fn main(sp: Spawner) {
                     // 6: 蜂鸣器页
                     request_page(&mut page, &mut page_changed, PAGE_BUZZ);
                 }
+                16 => {
+                    // 7: 汉字显示页
+                    request_page(&mut page, &mut page_changed, PAGE_ZH);
+                }
+                56 => {
+                    // 8: 图片显示页
+                    request_page(&mut page, &mut page_changed, PAGE_IMG);
+                }
                 _ => {}
             }
             }
@@ -2270,6 +2421,9 @@ async fn main(sp: Spawner) {
             show_header_page(&mut lcd, page);
             draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
             draw_footer(&mut lcd, page);
+            if page == PAGE_IMG {
+                img_load_needed = true;
+            }
         }
         if led_changed {
             let on = LED_ENABLED.load(Ordering::Relaxed);
@@ -2280,6 +2434,11 @@ async fn main(sp: Spawner) {
         }
         if !page_changed && (footer_changed || led_changed) {
             draw_footer(&mut lcd, page);
+        }
+        if img_load_needed && page == PAGE_IMG {
+            img_load_needed = false;
+            show_image_page(&mut lcd, sd_mutex, &rtc_time, page).await;
+            last_activity = Instant::now();
         }
 
         tick = tick.wrapping_add(1);
@@ -2531,10 +2690,22 @@ async fn main(sp: Spawner) {
                 TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                 defmt::warn!("TF card removed");
                 refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                if page == PAGE_ZH {
+                    draw_zh_page(&mut lcd);
+                }
+                if page == PAGE_IMG {
+                    img_load_needed = true;
+                }
             }
             if inserted {
                 TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                 refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                if page == PAGE_ZH {
+                    draw_zh_page(&mut lcd);
+                }
+                if page == PAGE_IMG {
+                    img_load_needed = true;
+                }
                 show_header_time(&mut lcd, &rtc_time);
             }
         }
@@ -2557,6 +2728,9 @@ async fn main(sp: Spawner) {
             draw_header(&mut lcd, page, &rtc_time);
             draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
             draw_footer(&mut lcd, page);
+            if page == PAGE_IMG {
+                img_load_needed = true;
+            }
             wake_suppress = 2;
             let _ = KEY_EVENTS.swap(0, Ordering::Relaxed);
             defmt::info!(

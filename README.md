@@ -29,7 +29,9 @@
 │       ├── sd_card.rs         # TF 卡 SPI 驱动 (CMD18/25 多块读写) + 热插拔检测
 │       ├── usb_msc.rs         # USB OTG FS MSC + SCSI 子集
 │       ├── w25q128.rs         # W25Q128 QSPI Flash
-│       ├── lcd.rs / font.rs   # ST7789 240x240 + 8x16 ASCII 字库
+│       ├── lcd.rs / font.rs   # ST7789 240x240 + 8x16 ASCII 字库 + UTF-8 混排
+│       ├── font_zh.rs         # Unicode 16x16 中文字库查询 (W25Q128 0x200000)
+│       ├── picture.rs / jpeg.rs # BMP 流式显示 + 轻量级基线 JPEG 解码显示
 │       ├── icm20608.rs        # 六轴传感器 (bit-bang I2C)
 │       ├── aht10.rs           # 温湿度传感器 (I2C 0x38, SCL=PD6/SDA=PC1)
 │       ├── ir.rs              # NEC 红外遥控接收 (PB1/TIM3_CH4 输入捕获)
@@ -44,9 +46,9 @@
 
 ## 固件已实现功能
 
-- ICM20608 六轴传感器采集，LCD 6 页显示 + KEY0/1/2 操作
+- ICM20608 六轴传感器采集，LCD 8 页显示 + KEY0/1/2 操作
 - USART1 TX (PA9，115200 8N1) 输出 `$IMU` / `$BOOT` / `$LOG` 遥测与诊断帧（可接 USB-TTL，或经 USART1 跳帽接 ST-Link 虚拟串口）
-- W25Q128 QSPI Flash、SD/TF 卡 SPI、FAT32 只读加载配置与 WiFi 镜像（镜像不嵌入 MCU 固件，由 TF 卡同步到 W25Q128 0x180000）
+- W25Q128 QSPI Flash、SD/TF 卡 SPI、FAT32 只读加载配置/WiFi 镜像/Noto Sans CJK Unicode 字库/图片（WiFi 镜像不嵌入 MCU 固件，由 TF 卡同步到 W25Q128 0x180000；字库同步到 0x200000）
 - AP6181 (BCM43362) SDIO WiFi：固件加载、NVRAM、扫描、WPA2 STA 连接
 - 网络：DHCPv4（携带 Host Name option 12，路由器可显示设备名）、IPv6 SLAAC、DNS A/AAAA 域名解析、TCP 客户端 (支持域名/IPv4/IPv6 目标)
 - USB OTG FS：USB Mass Storage (MSC) 将 TF 卡作为 U 盘暴露给 PC，适合由 PC 端直接格式化和读写 TF 卡 (PLLSAI1 提供 48MHz USB 时钟；CMD18/CMD25 多块读写 + 批量 Bulk IN)
@@ -59,7 +61,9 @@
 - 蜂鸣器：PB2 有源蜂鸣器默认静音，仅在第 6 页 (按 KEY0/KEY2 翻到，或遥控器数字 6) 按遥控器 PLAY 键短响 120ms，按住/连发不会长响
 - 红外：NEC 遥控接收，第 5 页显示地址/键值/命令/符号/连发次数/帧数，按键可控制翻页、LED，第 6 页 PLAY 短响蜂鸣器
 - 桌面端同时接收串口与 TCP `:9000` (IPv4/IPv6 双栈)
-- LCD 文本字符级脏更新：驱动缓存 8x16 字符单元 (512 项/2KB)，未变化的字符/颜色跳过 SPI 写入
+- LCD 文本字符级脏更新：驱动缓存 8x16 ASCII / 16x16 中文字符单元 (512 项/4KB)，按 Unicode 码点缓存，未变化的字符/颜色跳过 SPI 写入
+- 汉字显示（实验 28）：UTF-8 字符串直接按 Unicode 查 PFNT 16x16 点阵（W25Q128 字库分区），缺失字模显示空心方框
+- 图片显示（实验 29）：240×240 24-bit BMP 逐行流式显示；基线 JPEG (SOF0/8-bit/1 或 3 分量/4:4:4/4:2:2/4:2:0，≤32KB) 使用自研轻量解码器逐 MCU 行输出 RGB565，工作内存复用 32KB SRAM2
 - 页面与 KEY1 动作：
   1. IMU：六轴/温度数据，KEY1 开关 `$IMU` 遥测
   2. SYS：外设/TF/配置/WiFi 固件/RGB/遥测/复位源，KEY1 开关 RGB LED
@@ -67,6 +71,9 @@
   4. ENV：AHT10/AP3216C/ADC/DAC/TIM4/RNG，KEY1 开关 DAC 阶梯输出
   5. IR：NEC 红外状态，KEY1 清空统计
   6. BUZZ：蜂鸣器说明，KEY1 短响 120ms
+  7. ZH：汉字显示实验（UTF-8/Unicode 16×16 点阵），KEY1 切换配色/高亮样式
+  8. IMG：图片显示实验（BMP/JPEG 交替），KEY1 切换下一张图片
+- 遥控器数字键 1..8 直接跳转对应页面（UP/DOWN 仍为翻页）
 - 例程计划与详细进度见 [EXPERIMENTS.md](EXPERIMENTS.md)
 
 ## 构建与烧录
@@ -121,5 +128,5 @@ DEFMT_LOG=info cargo run --release
 
 ## TF 卡配置
 
-把 `sdcard/pandora.cfg` 和 `sdcard/wifi_image_1.0.rbl` 复制到 FAT32 格式的 TF 卡根目录。
+把 `sdcard/pandora.cfg`、`sdcard/wifi_image_1.0.rbl`、`sdcard/SYSTEM/`、`sdcard/PICTURE/` 复制到 FAT32 格式的 TF 卡根目录。
 详见 `sdcard/README.txt`，可用 `python3 scripts/check_sdcard.py` 校验。

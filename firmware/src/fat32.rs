@@ -3,6 +3,8 @@
 //! 最小 FAT32 只读驱动 (供 TF 卡加载 pandora.cfg / wifi_image_1.0.rbl)
 //! 只支持 MBR 单分区 + FAT32、512 字节扇区、根目录、8.3 短文件名和 VFAT 长文件名。
 
+use alloc::vec::Vec;
+
 use crate::sd_card::SdCard;
 
 #[derive(Clone, Copy)]
@@ -18,6 +20,7 @@ pub struct Fat32 {
 pub struct FileEntry {
     pub cluster: u32,
     pub size: u32,
+    pub attr: u8,
 }
 
 fn rd16(b: &[u8], off: usize) -> u16 {
@@ -238,9 +241,14 @@ impl Fat32 {
         }
     }
 
-    /// 在根目录按文件名查找 (不区分大小写，支持 VFAT 长文件名)
-    pub fn find_file(&self, sd: &mut SdCard, target_lower: &str) -> Option<FileEntry> {
-        let mut dir_cluster = self.root_cluster;
+    /// 在指定目录簇内按文件名查找 (不区分大小写，支持 VFAT 长文件名)
+    fn find_entry_in_dir(
+        &self,
+        sd: &mut SdCard,
+        start_cluster: u32,
+        target_lower: &str,
+    ) -> Option<FileEntry> {
+        let mut dir_cluster = start_cluster;
         let mut lfn = [0xFFFFu16; 64];
         let mut lfn_len = 0usize;
         let mut lfn_active = false;
@@ -312,6 +320,7 @@ impl Fat32 {
                         return Some(FileEntry {
                             cluster: (hi << 16) | lo,
                             size: rd32(entry, 28),
+                            attr,
                         });
                     }
                 }
@@ -322,6 +331,41 @@ impl Fat32 {
             }
         }
         None
+    }
+
+    /// 在根目录按文件名查找 (不区分大小写，支持 VFAT 长文件名)
+    pub fn find_file(&self, sd: &mut SdCard, target_lower: &str) -> Option<FileEntry> {
+        self.find_entry_in_dir(sd, self.root_cluster, target_lower)
+    }
+
+    /// 按路径查找文件，例如 "PICTURE/PANDORA.BMP"；目录/文件名不区分大小写
+    pub fn find_path(&self, sd: &mut SdCard, path: &str) -> Option<FileEntry> {
+        let mut cluster = self.root_cluster;
+        let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
+        let mut found: Option<FileEntry> = None;
+        while let Some(part) = parts.next() {
+            if part.len() > 63 {
+                return None;
+            }
+            let mut lower = [0u8; 64];
+            for (i, &b) in part.as_bytes().iter().enumerate() {
+                lower[i] = if b.is_ascii_uppercase() { b + 32 } else { b };
+            }
+            let lower_str = core::str::from_utf8(&lower[..part.len()]).ok()?;
+            let entry = self.find_entry_in_dir(sd, cluster, lower_str)?;
+            if parts.peek().is_some() {
+                if entry.attr & 0x10 == 0 || entry.cluster < 2 {
+                    return None;
+                }
+                cluster = entry.cluster;
+            } else {
+                if entry.attr & 0x10 != 0 {
+                    return None;
+                }
+                found = Some(entry);
+            }
+        }
+        found
     }
 
     /// 读取文件开头最多 buf.len() 字节；返回实际读到的字节数
@@ -366,6 +410,29 @@ impl Fat32 {
             }
         }
         Some(filled)
+    }
+
+    /// 将整个文件读入 Vec（限制最大长度，供 JPEG 解码等整文件读取场景使用）
+    pub fn read_file_to_vec(
+        &self,
+        sd: &mut SdCard,
+        file: FileEntry,
+        max_len: u32,
+    ) -> Option<Vec<u8>> {
+        if file.size > max_len {
+            return None;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(file.size as usize).ok()?;
+        let ok = self.stream_file(sd, file, 0, |chunk| {
+            out.extend_from_slice(chunk);
+            true
+        });
+        if ok && out.len() == file.size as usize {
+            Some(out)
+        } else {
+            None
+        }
     }
 
     /// 流式读取文件 [skip, file.size) 范围，按扇区回调；回调返回 false 表示中止

@@ -66,10 +66,65 @@ def check_cfg(path):
     print(f"  cfg ok: ssid={seen['wifi_ssid']} server={host}:{port}" + (f" dns={dns}" if dns else ""))
     return True
 
+def check_font(path):
+    data = open(path, "rb").read()
+    ok = True
+    if len(data) < 32 or data[:4] != b"PFNT":
+        print("  ! bad PFNT magic/size")
+        return False
+    version, width, height, glyph_bytes, index_bytes, glyph_count, index_off, glyph_off, crc, _ = struct.unpack_from("<HBBHHIIIII", data, 4)
+    if version != 1 or width != 16 or height != 16 or glyph_bytes != 32 or index_bytes != 2:
+        print(f"  ! unexpected header version={version} {width}x{height} glyph={glyph_bytes} index={index_bytes}")
+        ok = False
+    if index_off != 32 or glyph_off != 32 + 65536 * 2:
+        print(f"  ! unexpected offsets index={index_off} glyph={glyph_off}")
+        ok = False
+    expect = glyph_off + glyph_count * glyph_bytes
+    if len(data) != expect:
+        print(f"  ! size={len(data)} expected={expect}")
+        ok = False
+    calc = zlib.crc32(data[index_off:]) & 0xFFFFFFFF
+    if calc != crc:
+        print(f"  ! crc mismatch calc={calc:#x} hdr={crc:#x}")
+        ok = False
+    if len(data) >= index_off + 0x6C49 * 2 + 2:
+        gid = struct.unpack_from("<H", data, index_off + 0x6C49 * 2)[0]
+        if gid != 0xFFFF and glyph_off + gid * glyph_bytes + glyph_bytes <= len(data):
+            print(f"  font ok={ok} glyphs={glyph_count} crc={crc:#x} '汉' gid={gid}")
+        else:
+            print("  ! '汉' glyph missing")
+            ok = False
+    return ok
+
+def check_picture(path):
+    data = open(path, "rb").read()
+    if path.upper().endswith(".BMP"):
+        if len(data) < 54 or data[:2] != b"BM":
+            print("  ! bad BMP header")
+            return False
+        w, h = struct.unpack_from("<ii", data, 18)
+        bpp = struct.unpack_from("<H", data, 28)[0]
+        ok = w == 240 and h == 240 and bpp == 24
+        print(f"  BMP ok={ok} size={w}x{h} bpp={bpp} bytes={len(data)}")
+        return ok
+    if path.upper().endswith(".JPG"):
+        ok = data[:2] == b"\xff\xd8"
+        print(f"  JPG ok={ok} bytes={len(data)}")
+        return ok
+    return True
+
 def main():
     target = sys.argv[1] if len(sys.argv) > 1 else ROOT
     all_ok = True
-    for name, fn in [("wifi_image_1.0.rbl", check_rbl), ("pandora.cfg", check_cfg)]:
+    checks = [
+        ("wifi_image_1.0.rbl", check_rbl),
+        ("pandora.cfg", check_cfg),
+        ("SYSTEM/FONT/FONT16_U.BIN", check_font),
+        ("PICTURE/COLOR_BARS.BMP", check_picture),
+        ("PICTURE/PANDORA.BMP", check_picture),
+        ("PICTURE/PANDORA.JPG", check_picture),
+    ]
+    for name, fn in checks:
         p = os.path.join(target, name)
         print(f"== {p}")
         if not os.path.isfile(p):

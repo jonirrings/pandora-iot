@@ -12,6 +12,7 @@ use embassy_stm32::Peri;
 use embassy_time::{Duration, Timer};
 
 use crate::font::FONT_1608;
+use crate::font_zh;
 
 #[inline(always)]
 fn lcd_delay() {
@@ -35,8 +36,8 @@ pub const COLOR_MAGENTA: u16 = 0xF81F;
 /// 标题栏背景色: 柔和低饱和蓝灰 RGB565 (40,76,104)，替代刺眼的纯蓝
 pub const COLOR_HEADER_BG: u16 = 0x2A6D;
 
-/// 文本字符缓存: 直接映射表, 每项 4 字节压缩保存 (x, y, ch, fg_id, bg_id)
-/// 用于跳过未变化的 8x16 字符, 实现最小化 LCD 更新
+/// 文本字符缓存: 直接映射表, 每项 8 字节压缩保存 (x, y, codepoint, fg_id, bg_id, wide)
+/// 支持 8x16 ASCII 和 16x16 UTF-8 中文字符的脏更新
 const CHAR_CACHE_SIZE: usize = 512;
 const COLOR_ID_UNKNOWN: u8 = 0xFF;
 
@@ -61,7 +62,7 @@ pub struct Lcd {
     cs: Output<'static>,
     rst: Output<'static>,
     bl: Output<'static>,
-    char_cache: [u32; CHAR_CACHE_SIZE],
+    char_cache: [u64; CHAR_CACHE_SIZE],
 }
 
 impl Lcd {
@@ -205,17 +206,18 @@ impl Lcd {
         (h ^ (h >> 16)) & (CHAR_CACHE_SIZE - 1)
     }
 
-    fn pack_char_key(x: u16, y: u16, ch: u8, fg: u16, bg: u16) -> u32 {
+    fn pack_char_key(x: u16, y: u16, cp: u32, fg: u16, bg: u16, wide: bool) -> u64 {
         let fg_id = color_id(fg);
         let bg_id = color_id(bg);
         if fg_id == COLOR_ID_UNKNOWN || bg_id == COLOR_ID_UNKNOWN {
             return 0;
         }
-        (x as u32 & 0xFF)
-            | ((y as u32 & 0xFF) << 8)
-            | ((ch as u32) << 16)
-            | ((fg_id as u32) << 24)
-            | ((bg_id as u32) << 28)
+        (x as u64 & 0xFF)
+            | ((y as u64 & 0xFF) << 8)
+            | (((cp & 0xFFFF_FFFF) as u64) << 16)
+            | ((fg_id as u64) << 48)
+            | ((bg_id as u64) << 52)
+            | ((wide as u64) << 56)
     }
 
     /// 矩形区域被覆盖后, 失效与其相交的所有字符缓存项
@@ -227,14 +229,27 @@ impl Lcd {
             }
             let cx = (key & 0xFF) as u16;
             let cy = ((key >> 8) & 0xFF) as u16;
-            if cx < x1.saturating_add(8)
-                && cx.saturating_add(8) > x0
+            let cw = if (key >> 56) & 1 != 0 { 16 } else { 8 };
+            if cx < x1.saturating_add(cw)
+                && cx.saturating_add(cw) > x0
                 && cy < y1.saturating_add(16)
                 && cy.saturating_add(16) > y0
             {
                 *entry = 0;
             }
         }
+    }
+
+    /// 整行写入 RGB565 像素 (图片显示用，y 为行坐标)
+    pub fn draw_rgb565_row(&mut self, y: u16, pixels: &[u16]) {
+        if y >= LCD_HEIGHT || pixels.is_empty() || pixels.len() > LCD_WIDTH as usize {
+            return;
+        }
+        let x1 = (pixels.len() - 1) as u16;
+        self.invalidate_char_cache_rect(0, y, x1, y);
+        self.set_window(0, y, x1, y);
+        self.write_cmd(0x2C);
+        self.write_pixels(pixels);
     }
 
     /// 填充矩形 (分块写入, 避免大缓冲区)
@@ -262,11 +277,12 @@ impl Lcd {
         if !(0x20..=0x7E).contains(&ch) || x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
             return;
         }
-        let key = Self::pack_char_key(x, y, ch, fg, bg);
+        let key = Self::pack_char_key(x, y, ch as u32, fg, bg, false);
         let slot = Self::char_cache_index(x, y);
         if key != 0 && self.char_cache[slot] == key {
             return; // 该字符单元内容完全未变, 跳过 SPI 写入
         }
+        self.invalidate_char_cache_rect(x, y, x + 7, y + 15);
         let glyph = &FONT_1608[(ch - 0x20) as usize];
         self.set_window(x, y, x + 7, y + 15);
         self.write_cmd(0x2C); // GRAM 写入
@@ -283,18 +299,71 @@ impl Lcd {
         }
     }
 
-    /// 显示 ASCII 字符串, 逐字符推进 (对应官方 LCD_ShowString, 16 像素高字体)
-    pub fn show_string(&mut self, mut x: u16, mut y: u16, s: &str, fg: u16, bg: u16) {
-        for b in s.bytes() {
-            if b == b'\n' {
+    /// 显示 16x16 Unicode 中文字符 (UTF-8 解码后的码点)
+    pub fn show_wide_char(&mut self, x: u16, y: u16, cp: u32, fg: u16, bg: u16) {
+        if x + 16 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
+            return;
+        }
+        let key = Self::pack_char_key(x, y, cp, fg, bg, true);
+        let slot = Self::char_cache_index(x, y);
+        if key != 0 && self.char_cache[slot] == key {
+            return;
+        }
+        let mut glyph = [0u8; 32];
+        let ok = font_zh::get_glyph(cp, &mut glyph);
+        // 宽字符右半可能被此前绘制的 ASCII 覆盖: 写入前清掉所有相交缓存项
+        self.invalidate_char_cache_rect(x, y, x + 15, y + 15);
+        self.set_window(x, y, x + 15, y + 15);
+        self.write_cmd(0x2C);
+        let mut pixels = [0u16; 256];
+        if ok {
+            for row in 0..16 {
+                let bits = u16::from_be_bytes([glyph[row * 2], glyph[row * 2 + 1]]);
+                for col in 0..16 {
+                    pixels[row * 16 + col] = if bits & (0x8000 >> col) != 0 { fg } else { bg };
+                }
+            }
+        } else {
+            // 字库缺失时显示空心方框占位
+            for row in 0..16 {
+                for col in 0..16 {
+                    let border = row == 0 || row == 15 || col == 0 || col == 15;
+                    pixels[row * 16 + col] = if border { fg } else { bg };
+                }
+            }
+        }
+        self.write_pixels(&pixels);
+        if key != 0 {
+            self.char_cache[slot] = key;
+        }
+    }
+
+    /// 显示 UTF-8 字符串: ASCII 8x16, 中文 16x16 (对应官方 LCD_ShowString)
+    pub fn show_string(&mut self, start_x: u16, mut y: u16, s: &str, fg: u16, bg: u16) {
+        let mut x = start_x;
+        for ch in s.chars() {
+            if ch == '\n' {
                 y += 16;
+                x = start_x;
                 continue;
             }
-            if x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
-                break;
+            if ch == '\r' {
+                continue;
             }
-            self.show_char(x, y, b, fg, bg);
-            x += 8;
+            let cp = ch as u32;
+            if cp < 0x80 {
+                if x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
+                    break;
+                }
+                self.show_char(x, y, cp as u8, fg, bg);
+                x += 8;
+            } else {
+                if x + 16 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
+                    break;
+                }
+                self.show_wide_char(x, y, cp, fg, bg);
+                x += 16;
+            }
         }
     }
 }
