@@ -16,6 +16,10 @@ Linux 下格式化为 FAT32 (会清空卡上所有数据):
 4. PICTURE/*.BMP / *.JPG    — 240x240 图片显示实验资源
                                  含 COLOR_BARS.BMP / PANDORA.BMP / PANDORA.JPG
                                  支持 24-bit BMP 与基线 JPEG (SOF0, ≤32KB)
+5. AUDIO/*.WAV              — 音频实验资源 (16-bit PCM 44.1kHz 立体声)
+                                 含内置测试 TONE.WAV / CHORD.WAV / STEREO.WAV
+                                 录音机会新增 REC###.WAV 并自动加入播放列表
+                                 说明见 AUDIO/README.txt
 
 pandora.cfg 字段:
 - wifi_ssid / wifi_pass         WiFi 名称和密码 (2.4GHz, WPA2)
@@ -66,7 +70,12 @@ RGB 指示与待机:
 - 第 6 页 BUZZ: KEY1 短响蜂鸣器 120ms
 - 第 7 页 汉字: KEY1 切换配色/高亮样式 (UTF-8/Unicode 16x16 点阵字库)
 - 第 8 页 图片: KEY1 切换下一张图片 (PANDORA.BMP / PANDORA.JPG / COLOR_BARS.BMP)
-- KEY0=下一页, KEY2=上一页；遥控器数字键 1..8 直接跳转对应页面，UP/DOWN 翻页
+- 第 9 页 PLAY: WAV 音乐播放 (内置 TONE/CHORD/STEREO + 自动发现 AUDIO/REC###.WAV)，KEY1 播放/暂停
+- 第 10 页 REC : 录音机，KEY1 开始/停止并保存 AUDIO/REC###.WAV (PCM 16bit 44.1kHz 立体声)
+- KEY0=下一页, KEY2=上一页；遥控器数字键 1..8 直接跳转对应页面，UP/DOWN/LEFT/RIGHT 翻页
+- 遥控器 VOL+/VOL- 调节 ES8388 耳机音量 (每步约 2dB，范围 -30dB..+3dB)
+- 录音文件最长 120 秒，保存在 TF 卡 AUDIO/ 目录；重新进入第 9 页播放时会自动加入播放列表
+- 音频输出请使用 3.5mm 耳机或有源音箱；录音输入为板载 MIC
 
 固件启动或运行中插入 TF 卡时会自动读取 pandora.cfg，并比较/刷写:
 - wifi_image_1.0.rbl -> W25Q128 0x180000 分区 (约 1MB 起始于 0x180000)
@@ -77,6 +86,7 @@ RGB 指示与待机:
     python3 scripts/check_sdcard.py
 （拷贝完成后可对挂载的 TF 卡目录再运行一次：python3 scripts/check_sdcard.py /media/<user>/<card>）
 
-字库/图片重新生成（需要 Pillow，可选）:
+字库/图片/音频重新生成（字库和图片需要 Pillow，可选）:
     /usr/bin/python3 scripts/gen_unicode_font.py
     /usr/bin/python3 scripts/gen_pictures.py
+    /usr/bin/python3 scripts/gen_audio.py

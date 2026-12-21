@@ -113,6 +113,37 @@ def check_picture(path):
         return ok
     return True
 
+def check_wav(path):
+    data = open(path, "rb").read()
+    ok = (
+        len(data) >= 44
+        and data[:4] == b"RIFF"
+        and data[8:12] == b"WAVE"
+        and data[12:16] == b"fmt "
+        and data[36:40] == b"data"
+    )
+    if not ok:
+        print("  ! bad WAV header")
+        return False
+    fmt, channels, rate, byte_rate, block_align, bits = struct.unpack_from(
+        "<HHIIHH", data, 20
+    )
+    data_len = struct.unpack_from("<I", data, 40)[0]
+    ok = (
+        fmt == 1
+        and channels == 2
+        and rate == 44100
+        and bits == 16
+        and block_align == 4
+        and byte_rate == rate * block_align
+        and data_len + 44 == len(data)
+    )
+    print(
+        f"  WAV ok={ok} {channels}ch {rate}Hz {bits}bit "
+        f"frames={data_len // block_align} bytes={len(data)}"
+    )
+    return ok
+
 def main():
     target = sys.argv[1] if len(sys.argv) > 1 else ROOT
     all_ok = True
@@ -123,6 +154,9 @@ def main():
         ("PICTURE/COLOR_BARS.BMP", check_picture),
         ("PICTURE/PANDORA.BMP", check_picture),
         ("PICTURE/PANDORA.JPG", check_picture),
+        ("AUDIO/TONE.WAV", check_wav),
+        ("AUDIO/CHORD.WAV", check_wav),
+        ("AUDIO/STEREO.WAV", check_wav),
     ]
     for name, fn in checks:
         p = os.path.join(target, name)

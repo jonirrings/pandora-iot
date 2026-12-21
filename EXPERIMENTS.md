@@ -10,10 +10,10 @@
 
 ## 总体进度
 
-- 官方 1–36 例程：**25 个完成，1 个部分完成，9 个未开始，1 个跳过**
+- 官方 1–36 例程：**28 个完成，0 个部分完成，7 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 297 KB`、`data ≈ 1.5 KB`、`bss ≈ 74.5 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 323 KB`、`data ≈ 1.5 KB`、`bss ≈ 76.7 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -31,7 +31,7 @@
 | 7 | 窗口看门狗 | ✅ | WWDG 25ms，独立任务 + 阻塞路径喂狗 |
 | 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
 | 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
-| 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，8 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
+| 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，10 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
 | 11 | USMART 调试组件 | ⬜ | 计划基于串口实现函数/变量命令 |
 | 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
 | 13 | 硬件随机数 | ✅ | RNG 生成 TCP 随机种子 |
@@ -48,11 +48,11 @@
 | 24 | FLASH 模拟 EEPROM | ⬜ | 已有 W25Q128，可按需补内部 Flash 模拟 |
 | 25 | 内存管理 | ➖ | Rust 静态内存/无堆场景跳过 |
 | 26 | SD 卡实验 | ✅ | SPI1 TF 卡驱动 + 500ms 热插拔检测（USB 活跃时暂停） |
-| 27 | FATFS 实验 | 🟡 | FAT32 只读（配置/RBL/字库/图片，支持子目录查找与整文件读取）；固件侧写文件未做；PC 可经 USB MSC 读写 |
+| 27 | FATFS 实验 | ✅ | FAT32 读写：读取配置/RBL/字库/图片/音频与子目录查找；新建 8.3 文件、分配/链接簇、双 FAT 更新、目录项写入与 WAV 头回填 (录音 REC###.WAV)；PC 可经 USB MSC 读写 |
 | 28 | 汉字显示 | ✅ | UTF-8/Unicode 16×16 点阵字库 `SYSTEM/FONT/FONT16_U.BIN`（21,791 字，PFNT 平坦索引），TF 同步到 W25Q128 0x200000；第 7 页汉字/中英混排显示，KEY1 切换样式 |
 | 29 | 图片显示 | ✅ | 第 8 页从 TF/FAT32 显示 240×240 24-bit BMP（流式）与基线 JPEG (SOF0/4:4:4/4:2:2/4:2:0，≤32KB，自研解码器，复用 SRAM2)，KEY1 切换图片；实测 BMP≈320ms、JPEG≈475ms |
-| 30 | 音乐播放 | ⬜ | 计划 ES8388 + WAV 16bit 44.1kHz |
-| 31 | 录音机 | ⬜ | 计划 ES8388 录音保存 WAV |
+| 30 | 音乐播放 | ✅ | 第 9 页：ES8388 I2C + SAI1 Block A I2S (PLLSAI2 45.142857MHz，44.1kHz/16-bit/立体声)，流式播放 WAV PCM；KEY1 播放/暂停，自动循环 TONE/CHORD/STEREO 及自动发现的 AUDIO/REC###.WAV；遥控器 VOL+/VOL- 调 ES8388 音量 |
+| 31 | 录音机 | ✅ | 第 10 页：板载差分 MIC -> ES8388 ADC -> SAI1 Block B 同步接收 (Master A 发 0 时钟)，16-bit 44.1kHz 立体声，FAT32 写入 AUDIO/REC###.WAV (最长 120s)，WAV 头回填；实测 4.8s 录音 0 overrun、文件头/大小/波形校验通过 |
 | 32 | FPU 实验 | ✅ | `thumbv7em-none-eabihf` 已启用硬件 FPU（无单独演示） |
 | 33 | DSP 实验 | ⬜ | 计划 FFT/FIR，可结合 ICM20608 数据 |
 | 34 | 串口 IAP | ✅ | Bootloader @0x08000000 (64KB) + 应用 @0x08010000 (448KB)；USART1 115200 帧协议 (CRC16/CRC32)，`scripts/iap_flash.py` 升级；已实测串口升级并跳转 |
@@ -67,9 +67,10 @@
 - 配置：`pandora.cfg` 支持 `wifi_ssid` / `wifi_pass` / `server_host` / `server_port` / `dns_server` / `standby_sec` / `tz_offset` / `hostname` / `ntp_server`
 - DHCPv4 请求携带 Host Name option 12（默认 `pandora`，可在 `pandora.cfg` 配置），并请求 option 42 NTP 服务器
 - 时间同步：支持桌面端 TCP `$TIME` 与 NTP (SNTP) 客户端；NTP 服务器优先取 `ntp_server`，其次 DHCP option 42，未提供时回退 `ntp.aliyun.com`；自动/手动（NET 页 KEY1）对时
-- 8 页界面与 KEY1 上下文动作：IMU(遥测开关)、SYS(KEY1 开关 LED)、NET(KEY1 NTP 对时)、ENV(KEY1 开关 DAC)、IR(KEY1 清空统计)、BUZZ(KEY1 短响)、ZH(KEY1 切换配色)、IMG(KEY1 下一张图片)
+- 10 页界面与 KEY1 上下文动作：IMU(遥测开关)、SYS(KEY1 开关 LED)、NET(KEY1 NTP 对时)、ENV(KEY1 开关 DAC)、IR(KEY1 清空统计)、BUZZ(KEY1 短响)、ZH(KEY1 切换配色)、IMG(KEY1 下一张图片)、PLAY(KEY1 播放/暂停)、REC(KEY1 开始/停止保存)
 - 中文显示：UTF-8 字符串直接解析 Unicode 码点，16×16 点阵从 W25Q128 0x200000 查询；字库来源 Noto Sans CJK SC，覆盖 GBK/CP936 可解码的 21,791 个 BMP 字符，生成脚本 `scripts/gen_unicode_font.py`
 - 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作内存放未使用的 32KB SRAM2，主机端与 PIL 解码平均误差约 2–4/255
+- 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲与 PCM 转换缓冲复用 SRAM2 0x10004100..0x10008000；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
 - WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
 - 掉电/复位诊断：USART1 输出 `$BOOT,flags=...` 复位源标志
 - 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
@@ -78,28 +79,24 @@
 
 ### 优先级 1
 
-1. **ES8388 音乐播放/录音（实验 30/31）**
-   - I2C 配置 ES8388 + I2S 音频链路
-   - WAV 解析、TF 卡流式播放与录音保存 WAV（待评估文件写入路径）
-
-### 优先级 2
-
-2. **USB CDC 虚拟串口（实验 36）**
+1. **USB CDC 虚拟串口（实验 36）**
    - 与现有 MSC 组合时需评估端点/FIFO/IAD 和单接口限制
    - 可用于遥测、命令行与 USMART 类调试
 
+### 优先级 2
+
 ### 优先级 3
 
-4. PWM 输出（实验 9）、NEC 红外发送（实验 22）
-5. DMA 实验（实验 17，避开 DMA2_CH4）
-6. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
-7. 内部 Flash 模拟 EEPROM（实验 24）
-8. FATFS 写文件（实验 27 剩余部分）
-9. USMART 调试组件（实验 11）
+3. PWM 输出（实验 9）、NEC 红外发送（实验 22）
+4. DMA 实验（实验 17，避开 DMA2_CH4）
+5. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
+6. 内部 Flash 模拟 EEPROM（实验 24）
+7. USMART 调试组件（实验 11，可基于 USART1/USB CDC 做命令调试）
 
 ## 开发与硬件注意事项
 
 - 定时器/外设占用：
+  - SAI1 Block A/B + DMA2_CH1/CH2：ES8388 音频播放/录音（PE2..PE6 AF13）；PLLSAI2 提供 45.142857MHz 时钟
   - TIM2：Embassy 时间驱动
   - TIM3_CH4：红外接收输入捕获
   - TIM4：4Hz 更新中断（1Hz 计数、启动 RGB）
@@ -107,8 +104,8 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 298KB，余量约 150KB）；串口 IAP 使用 USART1 PA9/PA10 115200
-- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 298 KB/448 KB，主 SRAM 剩余约 22 KiB（含栈），32 KiB SRAM2 当前用于 JPEG 解码工作内存（0x10000000，约 16.2 KB `JpegWork`）
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 324KB，余量约 124KB）；串口 IAP 使用 USART1 PA9/PA10 115200
+- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 324 KB/448 KB，主 SRAM 剩余约 18 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

@@ -16,8 +16,8 @@ use embassy_stm32::interrupt::typelevel::{
 use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{
-    Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPreDiv, PllQDiv, PllRDiv,
-    PllSource, Sysclk,
+    Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv,
+    PllRDiv, PllSource, Sysclk,
 };
 use embassy_stm32::pac::exti::regs::Lines;
 use embassy_stm32::rng::Rng;
@@ -34,7 +34,9 @@ use embassy_time::{Duration, Instant, Timer};
 
 mod aht10;
 mod ap3216c;
+mod audio;
 mod config;
+mod es8388;
 mod fat32;
 mod font;
 mod font_zh;
@@ -128,7 +130,7 @@ fn defmt_panic() -> ! {
     panic_probe::hard_fault()
 }
 
-const PAGE_COUNT: u8 = 8;
+const PAGE_COUNT: u8 = 10;
 const PAGE_IMU: u8 = 0;
 const PAGE_SYS: u8 = 1;
 const PAGE_NET: u8 = 2;
@@ -137,8 +139,12 @@ const PAGE_IR: u8 = 4;
 const PAGE_BUZZ: u8 = 5;
 const PAGE_ZH: u8 = 6;
 const PAGE_IMG: u8 = 7;
+const PAGE_PLAY: u8 = 8;
+const PAGE_REC: u8 = 9;
 static ZH_STYLE: AtomicU8 = AtomicU8::new(0);
 static IMG_INDEX: AtomicU8 = AtomicU8::new(0);
+/// ES8388 耳机输出音量 0..33 (0=-30dB, 30=0dB, 33=+3dB)，默认 24 = -6dB
+static AUDIO_VOLUME: AtomicU8 = AtomicU8::new(24);
 const IMG_PATHS: [&str; 3] = [
     "PICTURE/PANDORA.BMP",
     "PICTURE/PANDORA.JPG",
@@ -377,7 +383,9 @@ fn rtc_wakeup_disable() {
 
 /// Stop2 唤醒后 HSI16 -> PLL(16/4*40=160MHz, R/2=80MHz, Q/4=40MHz) 恢复系统时钟
 fn restore_clocks_after_stop() {
-    use embassy_stm32::pac::rcc::vals::{Adcsel, Clk48sel, Pllm, Plln, Pllq, Pllr, Pllsrc, Sw};
+    use embassy_stm32::pac::rcc::vals::{
+        Adcsel, Clk48sel, Pllm, Plln, Pllp, Pllq, Pllr, Pllsrc, Sai1sel, Sw,
+    };
     use embassy_stm32::pac::{FLASH, RCC};
     // 若 WFI 未真正进入 Stop2 (仍由 PLL 运行), 不要关闭正在使用的 PLL
     if RCC.cfgr().read().sw() == Sw::PLL1_R && RCC.cr().read().pllon() {
@@ -393,6 +401,10 @@ fn restore_clocks_after_stop() {
         RCC.cr().modify(|w| w.set_pllsai1on(false));
     }
     while RCC.cr().read().pllsai1rdy() {}
+    if RCC.cr().read().pllsai2on() {
+        RCC.cr().modify(|w| w.set_pllsai2on(false));
+    }
+    while RCC.cr().read().pllsai2rdy() {}
     if RCC.cfgr().read().sw() != Sw::HSI {
         RCC.cfgr().modify(|w| w.set_sw(Sw::HSI));
         while RCC.cfgr().read().sws() != Sw::HSI {}
@@ -413,15 +425,24 @@ fn restore_clocks_after_stop() {
         w.set_pllq(Pllq::DIV4);
         w.set_pllqen(true);
     });
+    // PLLSAI2: 4MHz * 79 / 7 = 45.142857MHz -> SAI1 44.1kHz (MCKDIV=/4，约 44.085kHz)
+    RCC.pllsai2cfgr().write(|w| {
+        w.set_plln(Plln::MUL79);
+        w.set_pllp(Pllp::DIV7);
+        w.set_pllpen(true);
+    });
     RCC.cr().modify(|w| w.set_pllon(true));
     RCC.cr().modify(|w| w.set_pllsai1on(true));
+    RCC.cr().modify(|w| w.set_pllsai2on(true));
     while !RCC.cr().read().pllrdy() {}
     while !RCC.cr().read().pllsai1rdy() {}
+    while !RCC.cr().read().pllsai2rdy() {}
     RCC.cfgr().modify(|w| w.set_sw(Sw::PLL1_R));
     while RCC.cfgr().read().sws() != Sw::PLL1_R {}
     RCC.ccipr().modify(|w| {
         w.set_clk48sel(Clk48sel::PLLSAI1_Q);
         w.set_adcsel(Adcsel::SYS);
+        w.set_sai1sel(Sai1sel::PLLSAI2_P);
     });
 }
 
@@ -774,7 +795,7 @@ fn show_header_time(lcd: &mut Lcd, rtc: &RtcTimeProvider) {
     if !rendered {
         let _ = core::fmt::write(&mut lb, format_args!("----.--.-- --:--:--"));
     }
-    lcd.show_string(4, 4, lb.as_str(), COLOR_WHITE, COLOR_HEADER_BG);
+    lcd.show_string(0, 4, lb.as_str(), COLOR_WHITE, COLOR_HEADER_BG);
 
     // 固定 6 字符宽 (不足补空格), 避免每秒 fill_rect 清空时区区域导致字符缓存全部失效
     let mut tzb = LineBuf::new();
@@ -787,24 +808,30 @@ fn show_header_time(lcd: &mut Lcd, rtc: &RtcTimeProvider) {
         tzb.buf[tzb.len] = b' ';
         tzb.len += 1;
     }
-    lcd.show_string(160, 4, tzb.as_str(), COLOR_CYAN, COLOR_HEADER_BG);
+    lcd.show_string(152, 4, tzb.as_str(), COLOR_CYAN, COLOR_HEADER_BG);
 }
 
 /// 标题栏: 日期时间 + 时区标记 + 右侧页码
+/// 页码右对齐到屏幕右边缘 (最多 "10/10" 5 字符 = 40px，占 x200..239)
+fn show_page_indicator(lcd: &mut Lcd, page: u8, clear_area: bool) {
+    if clear_area {
+        lcd.fill_rect(200, 0, LCD_WIDTH - 1, 23, COLOR_HEADER_BG);
+    }
+    let mut lb = LineBuf::new();
+    let _ = core::fmt::write(&mut lb, format_args!("{}/{}", page + 1, PAGE_COUNT));
+    let x = LCD_WIDTH.saturating_sub((lb.len as u16) * 8);
+    lcd.show_string(x, 4, lb.as_str(), COLOR_WHITE, COLOR_HEADER_BG);
+}
+
 fn draw_header(lcd: &mut Lcd, page: u8, rtc: &RtcTimeProvider) {
     lcd.fill_rect(0, 0, LCD_WIDTH - 1, 23, COLOR_HEADER_BG);
     show_header_time(lcd, rtc);
-    let mut lb = LineBuf::new();
-    let _ = core::fmt::write(&mut lb, format_args!("{}/{}", page + 1, PAGE_COUNT));
-    lcd.show_string(212, 4, lb.as_str(), COLOR_WHITE, COLOR_HEADER_BG);
+    show_page_indicator(lcd, page, false);
 }
 
 /// 翻页时只刷新标题栏右侧页码区域, 避免整条标题栏/时间重绘
 fn show_header_page(lcd: &mut Lcd, page: u8) {
-    lcd.fill_rect(208, 0, LCD_WIDTH - 1, 23, COLOR_HEADER_BG);
-    let mut lb = LineBuf::new();
-    let _ = core::fmt::write(&mut lb, format_args!("{}/{}", page + 1, PAGE_COUNT));
-    lcd.show_string(212, 4, lb.as_str(), COLOR_WHITE, COLOR_HEADER_BG);
+    show_page_indicator(lcd, page, true);
 }
 
 /// 请求切换页面: 目标页与当前页相同时跳过整页重绘
@@ -815,6 +842,24 @@ fn request_page(page: &mut u8, page_changed: &mut bool, target: u8) {
     }
     *page = target;
     *page_changed = true;
+}
+
+fn draw_play_volume(lcd: &mut Lcd) {
+    let vol = AUDIO_VOLUME.load(Ordering::Relaxed) as i16;
+    let mut lb = LineBuf::new();
+    let _ = core::fmt::write(&mut lb, format_args!("Vol: {:+}dB (VOL+/-)", vol - 30));
+    lcd.fill_rect(8, 178, 232, 193, COLOR_BLACK);
+    lcd.show_string(8, 178, lb.as_str(), COLOR_GREEN, COLOR_BLACK);
+}
+
+fn adjust_volume(i2c: &mut BitI2c, delta: i8) {
+    let cur = AUDIO_VOLUME.load(Ordering::Relaxed) as i16;
+    let next = (cur + delta as i16).clamp(0, 33) as u8;
+    if next != cur as u8 {
+        AUDIO_VOLUME.store(next, Ordering::Relaxed);
+        let _ = es8388::set_volume(i2c, next);
+        defmt::info!("VOL: step={} db={}", next as u32, next as i16 - 30);
+    }
 }
 
 fn trigger_beep() -> bool {
@@ -865,6 +910,14 @@ fn draw_footer(lcd: &mut Lcd, page: u8) {
         }
         PAGE_IMG => {
             let _ = core::fmt::write(&mut lb, format_args!("K1:NEXT IMG"));
+            COLOR_YELLOW
+        }
+        PAGE_PLAY => {
+            let _ = core::fmt::write(&mut lb, format_args!("K1:PLAY/PAUSE"));
+            COLOR_YELLOW
+        }
+        PAGE_REC => {
+            let _ = core::fmt::write(&mut lb, format_args!("K1:REC/STOP"));
             COLOR_YELLOW
         }
         _ => {
@@ -1420,22 +1473,22 @@ fn draw_zh_page(lcd: &mut Lcd) {
     let style = ZH_STYLE.load(Ordering::Relaxed);
     let c1 = if style == 0 { COLOR_YELLOW } else { COLOR_MAGENTA };
     let c2 = if style == 0 { COLOR_CYAN } else { COLOR_GREEN };
-    lcd.show_string(8, ZH_ROW_Y[0], "汉字显示实验", c1, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[1], "UTF-8 / Unicode 字库", c2, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[0], "Chinese Font Demo", c1, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[1], "UTF-8 Unicode 16x16", c2, COLOR_BLACK);
     lcd.show_string(8, ZH_ROW_Y[2], "正点原子 潘多拉", COLOR_GREEN, COLOR_BLACK);
     lcd.show_string(8, ZH_ROW_Y[3], "STM32L475VE 开发板", COLOR_WHITE, COLOR_BLACK);
     lcd.show_string(8, ZH_ROW_Y[4], "你好，世界！", COLOR_MAGENTA, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[5], "汉字点阵 16x16", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[5], "汉字显示测试 16x16", COLOR_CYAN, COLOR_BLACK);
     let (font_txt, font_col) = if font_zh::ready() {
-        ("字库: 正常", COLOR_GREEN)
+        ("Font: OK", COLOR_GREEN)
     } else {
-        ("字库: 缺失", COLOR_RED)
+        ("Font: MISSING", COLOR_RED)
     };
     lcd.show_string(8, ZH_ROW_Y[6], font_txt, font_col, COLOR_BLACK);
     lcd.show_string(
         8,
         ZH_ROW_Y[7],
-        if style == 0 { "样式: 默认" } else { "样式: 高亮" },
+        if style == 0 { "Style: Default" } else { "Style: Highlight" },
         COLOR_YELLOW,
         COLOR_BLACK,
     );
@@ -1444,11 +1497,120 @@ fn draw_zh_page(lcd: &mut Lcd) {
 /// 页面 8: 图片显示实验占位画面 (实际 BMP/JPEG 由主循环异步从 TF 卡读取并满屏绘制)
 fn draw_img_page_wait(lcd: &mut Lcd) {
     let idx = IMG_INDEX.load(Ordering::Relaxed) as usize % IMG_PATHS.len();
-    lcd.show_string(8, 48, "图片显示实验", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(8, 78, "读取 TF 卡图片...", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 48, "Image Display Demo", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 78, "Reading TF picture...", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(8, 108, IMG_PATHS[idx], COLOR_WHITE, COLOR_BLACK);
     lcd.show_string(8, 138, "240x240 BMP/JPEG", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(8, 168, "KEY1: 下一张图片", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(8, 168, "KEY1: Next image", COLOR_GREEN, COLOR_BLACK);
+}
+
+fn audio_time_str(frames: u32) -> LineBuf {
+    let secs = frames / 44_100;
+    let mut lb = LineBuf::new();
+    let _ = core::fmt::write(&mut lb, format_args!("{:02}:{:02}", secs / 60, secs % 60));
+    lb
+}
+
+fn draw_play_dynamic(lcd: &mut Lcd) {
+    let state = audio::state();
+    let track = audio::track() as usize;
+    let track_total = audio::track_total() as usize;
+    let pos = audio::pos_frames();
+    let total = audio::total_frames();
+    let (st_txt, st_col) = match state {
+        audio::STATE_PLAYING => ("Playing", COLOR_GREEN),
+        audio::STATE_PAUSED => ("Paused", COLOR_YELLOW),
+        audio::STATE_ERROR => ("Error", COLOR_RED),
+        _ => ("Stopped", COLOR_WHITE),
+    };
+    lcd.fill_rect(72, 52, 232, 67, COLOR_BLACK);
+    let mut nb = LineBuf::new();
+    if track < audio::TRACK_COUNT {
+        let _ = core::fmt::write(
+            &mut nb,
+            format_args!("{} {}/{}", audio::TRACK_NAMES[track], track + 1, track_total.max(1)),
+        );
+    } else {
+        let _ = core::fmt::write(
+            &mut nb,
+            format_args!(
+                "REC{:03}.WAV {}/{}",
+                audio::track_rec_num(),
+                track + 1,
+                track_total.max(1)
+            ),
+        );
+    }
+    lcd.show_string(72, 52, nb.as_str(), COLOR_WHITE, COLOR_BLACK);
+    lcd.fill_rect(72, 73, 232, 88, COLOR_BLACK);
+    lcd.show_string(72, 73, st_txt, st_col, COLOR_BLACK);
+    lcd.fill_rect(72, 94, 232, 109, COLOR_BLACK);
+    let mut lb = LineBuf::new();
+    let _ = core::fmt::write(&mut lb, format_args!("{}", audio_time_str(pos).as_str()));
+    let _ = core::fmt::write(&mut lb, format_args!("/{}", audio_time_str(total).as_str()));
+    lcd.show_string(72, 94, lb.as_str(), COLOR_CYAN, COLOR_BLACK);
+}
+
+fn draw_play_page(lcd: &mut Lcd) {
+    lcd.show_string(8, 30, "Audio Player (Exp 30)", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 52, "Track:", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 73, "State:", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 94, "Time :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 115, "Format: WAV 16bit", COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 136, "Rate  : 44.1kHz Stereo", COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 157, "Output: ES8388 HP OUT1", COLOR_WHITE, COLOR_BLACK);
+    draw_play_volume(lcd);
+    draw_play_dynamic(lcd);
+}
+
+fn draw_rec_dynamic(lcd: &mut Lcd) {
+    let state = audio::state();
+    let bytes = audio::rec_bytes();
+    let idx = audio::rec_index();
+    let (st_txt, st_col) = match state {
+        audio::STATE_RECORDING => ("Recording", COLOR_RED),
+        audio::STATE_SAVED => ("Saved", COLOR_GREEN),
+        audio::STATE_ERROR => ("Error", COLOR_RED),
+        audio::STATE_PLAYING | audio::STATE_PAUSED => ("Audio busy", COLOR_YELLOW),
+        _ => ("Idle", COLOR_WHITE),
+    };
+    lcd.fill_rect(72, 52, 232, 67, COLOR_BLACK);
+    if state == audio::STATE_ERROR {
+        let mut eb = LineBuf::new();
+        let _ = core::fmt::write(&mut eb, format_args!("{} (code {})", st_txt, audio::last_error()));
+        lcd.show_string(72, 52, eb.as_str(), st_col, COLOR_BLACK);
+    } else {
+        lcd.show_string(72, 52, st_txt, st_col, COLOR_BLACK);
+    }
+    lcd.fill_rect(72, 73, 232, 88, COLOR_BLACK);
+    let mut lb = LineBuf::new();
+    if idx > 0 {
+        let _ = core::fmt::write(&mut lb, format_args!("AUDIO/REC{:03}.WAV", idx));
+        lcd.show_string(72, 73, lb.as_str(), COLOR_WHITE, COLOR_BLACK);
+    } else {
+        lcd.show_string(72, 73, "(no recording)", COLOR_WHITE, COLOR_BLACK);
+    }
+    lcd.fill_rect(72, 94, 232, 109, COLOR_BLACK);
+    let secs = bytes / 176_400;
+    let mut tb = LineBuf::new();
+    let _ = core::fmt::write(&mut tb, format_args!("{:02}:{:02}", secs / 60, secs % 60));
+    lcd.show_string(72, 94, tb.as_str(), COLOR_CYAN, COLOR_BLACK);
+    lcd.fill_rect(72, 115, 232, 130, COLOR_BLACK);
+    let mut sb = LineBuf::new();
+    let _ = core::fmt::write(&mut sb, format_args!("{} bytes", bytes));
+    lcd.show_string(72, 115, sb.as_str(), COLOR_WHITE, COLOR_BLACK);
+}
+
+fn draw_rec_page(lcd: &mut Lcd) {
+    lcd.show_string(8, 30, "Voice Recorder (Exp 31)", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 52, "State:", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 73, "File :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 94, "Time :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 115, "Size :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 136, "Format: WAV 16bit 44.1k", COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 157, "Input : onboard MIC", COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 178, "K1: Start / Stop & Save", COLOR_GREEN, COLOR_BLACK);
+    draw_rec_dynamic(lcd);
 }
 
 fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
@@ -1463,6 +1625,8 @@ fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: 
         PAGE_BUZZ => draw_buzz_page(lcd),
         PAGE_ZH => draw_zh_page(lcd),
         PAGE_IMG => draw_img_page_wait(lcd),
+        PAGE_PLAY => draw_play_page(lcd),
+        PAGE_REC => draw_rec_page(lcd),
         _ => {}
     }
 }
@@ -1735,9 +1899,9 @@ async fn show_image_page(
     draw_footer(lcd, page);
     if !ok {
         lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
-        lcd.show_string(12, 62, "图片显示失败", COLOR_RED, COLOR_BLACK);
+        lcd.show_string(12, 62, "Image display failed", COLOR_RED, COLOR_BLACK);
         lcd.show_string(12, 92, path, COLOR_YELLOW, COLOR_BLACK);
-        lcd.show_string(12, 122, "请检查 TF 卡与 PICTURE 目录", COLOR_CYAN, COLOR_BLACK);
+        lcd.show_string(12, 122, "Check TF card / PICTURE", COLOR_CYAN, COLOR_BLACK);
         draw_footer(lcd, page);
     }
     ok
@@ -1777,20 +1941,29 @@ async fn main(sp: Spawner) {
         sys: Sysclk::PLL1_R,
         pll: Some(Pll {
             source: PllSource::HSE,
-            prediv: PllPreDiv::DIV1,
-            mul: PllMul::MUL20,
+            prediv: PllPreDiv::DIV2, // 8MHz / 2 = 4MHz (PLL1/SAI 共用 PLLM)
+            mul: PllMul::MUL40,
             divp: None,
             divq: Some(PllQDiv::DIV4), // VCO 160MHz / 4 = 40MHz -> SDMMC1 内核时钟
             divr: Some(PllRDiv::DIV2),
         }),
         ls: LsConfig::default_lse(), // LSE 32.768kHz 供 RTC
-        // PLLSAI1: 输入 HSE 8MHz / PLLM 1 * 24 = 192MHz, Q=/4 -> 48MHz 供 USB/SDMMC/RNG
+        // PLLSAI1: 4MHz * 48 = 192MHz, Q=/4 -> 48MHz 供 USB/SDMMC/RNG
         pllsai1: Some(Pll {
             source: PllSource::HSE,
-            prediv: PllPreDiv::DIV1,
-            mul: PllMul::MUL24,
+            prediv: PllPreDiv::DIV2,
+            mul: PllMul::MUL48,
             divp: None,
             divq: Some(PllQDiv::DIV4),
+            divr: None,
+        }),
+        // PLLSAI2: 4MHz * 79 = 316MHz, P=/7 -> 45.142857MHz 供 SAI1
+        pllsai2: Some(Pll {
+            source: PllSource::HSE,
+            prediv: PllPreDiv::DIV2,
+            mul: PllMul::MUL79,
+            divp: Some(PllPDiv::DIV7),
+            divq: None,
             divr: None,
         }),
         ..RccConfig::new()
@@ -1799,6 +1972,8 @@ async fn main(sp: Spawner) {
     config.rcc.mux.clk48sel = embassy_stm32::rcc::mux::Clk48sel::PLLSAI1_Q;
     // ADC 内核时钟选择 SYSCLK (80MHz, ADC 内部再分频)
     config.rcc.mux.adcsel = embassy_stm32::rcc::mux::Adcsel::SYS;
+    // SAI1 音频时钟选择 PLLSAI2_P
+    config.rcc.mux.sai1sel = embassy_stm32::rcc::mux::Sai1sel::PLLSAI2_P;
     let p = embassy_stm32::init(config);
 
     // RNG 硬件随机数: 生成 TCP 随机种子并打印样例
@@ -1861,6 +2036,21 @@ async fn main(sp: Spawner) {
     let mut ap = Ap3216c::new();
     let ap_ok = ap.init(&mut i2c);
     defmt::info!("AP3216C init ok={}", ap_ok);
+
+    // ES8388 音频供电 (PA15 高有效) + 初始化 (与 AP3216C/ICM20608 共用 PC0/PC1)
+    let mut audio_pwr = Output::new(p.PA15, Level::Low, Speed::High);
+    audio_pwr.set_low();
+    Timer::after(Duration::from_millis(4)).await;
+    audio_pwr.set_high();
+    Timer::after(Duration::from_millis(80)).await;
+    let es_ok = es8388::init(&mut i2c);
+    if es_ok {
+        let vol = AUDIO_VOLUME.load(Ordering::Relaxed);
+        let _ = es8388::set_volume(&mut i2c, vol);
+        defmt::info!("ES8388 init ok (vol={})", vol as u32);
+    } else {
+        defmt::warn!("ES8388 init failed (I2C no ack?)");
+    }
 
     // 红外接收: PB1 = TIM3_CH4 (AF2) 输入捕获, NEC 38kHz 解码
     let mut ir_pin = embassy_stm32::gpio::Flex::new(p.PB1);
@@ -2201,6 +2391,20 @@ async fn main(sp: Spawner) {
     sp.spawn(key_exti_task(key2, 4).unwrap());
     sp.spawn(wwdg_task(wwdg).unwrap());
     sp.spawn(beep_task(beep).unwrap());
+    sp.spawn(
+        audio::audio_task(
+            p.SAI1,
+            p.PE2,
+            p.PE3,
+            p.PE4,
+            p.PE5,
+            p.PE6,
+            p.DMA2_CH1,
+            p.DMA2_CH2,
+            sd_mutex,
+        )
+        .unwrap(),
+    );
 
     const VALUE_X: u16 = 136;
 
@@ -2257,6 +2461,7 @@ async fn main(sp: Spawner) {
             last_wkup = wk;
             activity = true;
         }
+        let page_before = page;
         let mut page_changed = false;
         let mut led_changed = false;
         let mut footer_changed = false;
@@ -2334,6 +2539,41 @@ async fn main(sp: Spawner) {
                     img_load_needed = true;
                     defmt::info!("KEY1: image index -> {}", idx as u32);
                 }
+                PAGE_PLAY => {
+                    let st = audio::state();
+                    if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
+                        let _ = audio::send(audio::AudioCmd::TogglePause);
+                        defmt::info!("KEY1: audio pause toggle");
+                    } else if info.sd_ok {
+                        if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                            let t = audio::track();
+                            let _ = audio::send(audio::AudioCmd::StartPlay(t));
+                            defmt::info!("KEY1: audio play track={}", t);
+                        } else {
+                            defmt::warn!("KEY1: ES8388 playback config failed");
+                        }
+                    } else {
+                        defmt::warn!("KEY1: play ignored (TF not ready)");
+                    }
+                }
+                PAGE_REC => {
+                    let st = audio::state();
+                    if st == audio::STATE_RECORDING {
+                        let _ = audio::send(audio::AudioCmd::StopRecord);
+                        defmt::info!("KEY1: record stop/save");
+                    } else if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
+                        defmt::warn!("KEY1: record ignored (audio busy)");
+                    } else if info.sd_ok {
+                        if es8388::configure_record(&mut i2c) {
+                            let _ = audio::send(audio::AudioCmd::StartRecord);
+                            defmt::info!("KEY1: record start");
+                        } else {
+                            defmt::warn!("KEY1: ES8388 record config failed");
+                        }
+                    } else {
+                        defmt::warn!("KEY1: record ignored (TF not ready)");
+                    }
+                }
                 _ => {}
             }
         }
@@ -2363,15 +2603,31 @@ async fn main(sp: Spawner) {
                     }
                     led_changed = true;
                 }
-                98 | 34 | 224 => {
-                    // UP / LEFT / VOL-: 上一页
+                98 | 34 => {
+                    // UP / LEFT: 上一页
                     let target = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
                     request_page(&mut page, &mut page_changed, target);
                 }
-                168 | 194 | 144 => {
-                    // DOWN / RIGHT / VOL+: 下一页
+                168 | 194 => {
+                    // DOWN / RIGHT: 下一页
                     let target = (page + 1) % PAGE_COUNT;
                     request_page(&mut page, &mut page_changed, target);
+                }
+                224 => {
+                    // VOL-: 音量 -2 (约 -2dB)
+                    adjust_volume(&mut i2c, -2);
+                    footer_changed = true;
+                    if page == PAGE_PLAY {
+                        draw_play_volume(&mut lcd);
+                    }
+                }
+                144 => {
+                    // VOL+: 音量 +2 (约 +2dB)
+                    adjust_volume(&mut i2c, 2);
+                    footer_changed = true;
+                    if page == PAGE_PLAY {
+                        draw_play_volume(&mut lcd);
+                    }
                 }
                 2 => {
                     // PLAY: 仅在蜂鸣器页触发短响 120ms; 其他页回到 IMU 页
@@ -2417,6 +2673,12 @@ async fn main(sp: Spawner) {
         }
 
         if page_changed {
+            if page_before == PAGE_PLAY && page != PAGE_PLAY {
+                let _ = audio::send(audio::AudioCmd::Stop);
+            }
+            if page_before == PAGE_REC && page != PAGE_REC {
+                let _ = audio::send(audio::AudioCmd::StopRecord);
+            }
             defmt::info!("page -> {}/{}", page + 1, PAGE_COUNT);
             show_header_page(&mut lcd, page);
             draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
@@ -2652,6 +2914,10 @@ async fn main(sp: Spawner) {
                 update_diag_dynamic(&mut lcd);
             } else if page == PAGE_IR {
                 update_ir_dynamic(&mut lcd);
+            } else if page == PAGE_PLAY {
+                draw_play_dynamic(&mut lcd);
+            } else if page == PAGE_REC {
+                draw_rec_dynamic(&mut lcd);
             }
         }
 
@@ -2689,6 +2955,12 @@ async fn main(sp: Spawner) {
                 node_cfg = NodeConfig::new();
                 TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
                 defmt::warn!("TF card removed");
+                let ast = audio::state();
+                if ast == audio::STATE_PLAYING || ast == audio::STATE_PAUSED {
+                    let _ = audio::send(audio::AudioCmd::Stop);
+                } else if ast == audio::STATE_RECORDING {
+                    let _ = audio::send(audio::AudioCmd::StopRecord);
+                }
                 refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
                 if page == PAGE_ZH {
                     draw_zh_page(&mut lcd);
@@ -2712,7 +2984,11 @@ async fn main(sp: Spawner) {
 
         // 无操作超时进入待机 (Stop2): USB MSC 连接期间保持运行
         let usb_active = usb_msc::USB_ACTIVE.load(Ordering::Relaxed);
-        if activity || usb_active {
+        let ast = audio::state();
+        let audio_active = ast == audio::STATE_PLAYING
+            || ast == audio::STATE_PAUSED
+            || ast == audio::STATE_RECORDING;
+        if activity || usb_active || audio_active {
             last_activity = Instant::now();
         } else if last_activity.elapsed() >= Duration::from_secs(node_cfg.standby_sec.max(5) as u64) {
             defmt::info!(

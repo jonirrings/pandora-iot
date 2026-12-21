@@ -46,9 +46,9 @@
 
 ## 固件已实现功能
 
-- ICM20608 六轴传感器采集，LCD 8 页显示 + KEY0/1/2 操作
+- ICM20608 六轴传感器采集，LCD 10 页显示 + KEY0/1/2 操作
 - USART1 TX (PA9，115200 8N1) 输出 `$IMU` / `$BOOT` / `$LOG` 遥测与诊断帧（可接 USB-TTL，或经 USART1 跳帽接 ST-Link 虚拟串口）
-- W25Q128 QSPI Flash、SD/TF 卡 SPI、FAT32 只读加载配置/WiFi 镜像/Noto Sans CJK Unicode 字库/图片（WiFi 镜像不嵌入 MCU 固件，由 TF 卡同步到 W25Q128 0x180000；字库同步到 0x200000）
+- W25Q128 QSPI Flash、SD/TF 卡 SPI、FAT32 读写：加载配置/WiFi 镜像/Noto Sans CJK Unicode 字库/图片，并创建/写入 WAV 录音文件（WiFi 镜像不嵌入 MCU 固件，由 TF 卡同步到 W25Q128 0x180000；字库同步到 0x200000）
 - AP6181 (BCM43362) SDIO WiFi：固件加载、NVRAM、扫描、WPA2 STA 连接
 - 网络：DHCPv4（携带 Host Name option 12，路由器可显示设备名）、IPv6 SLAAC、DNS A/AAAA 域名解析、TCP 客户端 (支持域名/IPv4/IPv6 目标)
 - USB OTG FS：USB Mass Storage (MSC) 将 TF 卡作为 U 盘暴露给 PC，适合由 PC 端直接格式化和读写 TF 卡 (PLLSAI1 提供 48MHz USB 时钟；CMD18/CMD25 多块读写 + 批量 Bulk IN)
@@ -64,6 +64,9 @@
 - LCD 文本字符级脏更新：驱动缓存 8x16 ASCII / 16x16 中文字符单元 (512 项/4KB)，按 Unicode 码点缓存，未变化的字符/颜色跳过 SPI 写入
 - 汉字显示（实验 28）：UTF-8 字符串直接按 Unicode 查 PFNT 16x16 点阵（W25Q128 字库分区），缺失字模显示空心方框
 - 图片显示（实验 29）：240×240 24-bit BMP 逐行流式显示；基线 JPEG (SOF0/8-bit/1 或 3 分量/4:4:4/4:2:2/4:2:0，≤32KB) 使用自研轻量解码器逐 MCU 行输出 RGB565，工作内存复用 32KB SRAM2
+- 音乐播放（实验 30）：ES8388 (I2C) + SAI1 Block A I2S (PLLSAI2 45.14MHz，44.1kHz/16-bit/立体声)，从 TF 卡流式播放 WAV PCM，支持播放/暂停、自动切下一曲；播放列表为 `AUDIO/TONE.CHORD/STEREO.WAV` + 自动发现的 `AUDIO/REC###.WAV` 录音
+- 录音机（实验 31）：ES8388 差分 MIC 输入 + SAI1 Block B 同步接收 (44.1kHz/16-bit/立体声)，新增 FAT32 文件创建/簇分配/扇区写入/目录更新与 WAV 头回填，保存到 `AUDIO/REC###.WAV`，最长 120 秒；录音结束后可在第 9 页作为曲目播放
+- 遥控器 VOL+/VOL-：调节 ES8388 耳机输出音量 (0..33 级，每步 2 级，-30dB..+3dB)，UP/DOWN/LEFT/RIGHT 翻页
 - 页面与 KEY1 动作：
   1. IMU：六轴/温度数据，KEY1 开关 `$IMU` 遥测
   2. SYS：外设/TF/配置/WiFi 固件/RGB/遥测/复位源，KEY1 开关 RGB LED
@@ -73,7 +76,9 @@
   6. BUZZ：蜂鸣器说明，KEY1 短响 120ms
   7. ZH：汉字显示实验（UTF-8/Unicode 16×16 点阵），KEY1 切换配色/高亮样式
   8. IMG：图片显示实验（BMP/JPEG 交替），KEY1 切换下一张图片
-- 遥控器数字键 1..8 直接跳转对应页面（UP/DOWN 仍为翻页）
+  9. PLAY：WAV 音乐播放（含 `AUDIO/REC###.WAV` 录音），KEY1 播放/暂停
+ 10. REC：录音机，KEY1 开始 / 停止并保存 `AUDIO/REC###.WAV`
+- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 翻页；VOL+/VOL- 调节音量
 - 例程计划与详细进度见 [EXPERIMENTS.md](EXPERIMENTS.md)
 
 ## 构建与烧录

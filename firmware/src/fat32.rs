@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-//! 最小 FAT32 只读驱动 (供 TF 卡加载 pandora.cfg / wifi_image_1.0.rbl)
-//! 只支持 MBR 单分区 + FAT32、512 字节扇区、根目录、8.3 短文件名和 VFAT 长文件名。
+//! 最小 FAT32 驱动 (读取配置/RBL/字库/图片/音频，并支持录音文件创建与顺序写入)
+//! 支持 MBR 单分区 + FAT32、512 字节扇区、目录路径查找、8.3 短文件名和 VFAT 长文件名读取。
 
 use alloc::vec::Vec;
 
@@ -14,6 +14,8 @@ pub struct Fat32 {
     pub data_lba: u32,
     pub sectors_per_cluster: u32,
     pub root_cluster: u32,
+    pub num_fats: u32,
+    pub fat_sectors: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +166,8 @@ impl Fat32 {
             data_lba,
             sectors_per_cluster: spc,
             root_cluster,
+            num_fats,
+            fat_sectors: fat_sz32,
         })
     }
 
@@ -484,4 +488,606 @@ impl Fat32 {
         }
         pos >= file.size
     }
+}
+
+
+// ---------------------------------------------------------------------------
+// FAT32 写入支持 (录音 WAV 保存): 新建 8.3 文件、分配簇、顺序写扇区、更新目录项
+// ---------------------------------------------------------------------------
+const FAT_EOC: u32 = 0x0FFF_FFFF;
+const FAT_MASK: u32 = 0x0FFF_FFFF;
+
+#[derive(Clone, Copy)]
+pub struct DirSlot {
+    pub sector: u32,
+    pub offset: u16,
+}
+
+#[derive(Clone, Copy)]
+pub struct WavInfo {
+    pub channels: u8,
+    pub data_offset: u32,
+    pub data_size: u32,
+    pub frame_bytes: u8,
+}
+
+fn wr16(b: &mut [u8], off: usize, v: u16) {
+    b[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn wr32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// 顺序文件读取游标 (支持从任意文件偏移开始，按字节流读取)
+pub struct FileCursor {
+    pub fs: Fat32,
+    pub file: FileEntry,
+    cluster: u32,
+    sector_in_cluster: u32,
+    byte_in_sector: u16,
+    pos: u32,
+    limit: u32,
+    sec: [u8; 512],
+    sec_valid: bool,
+    valid: bool,
+}
+
+impl FileCursor {
+    pub fn new(
+        fs: &Fat32,
+        sd: &mut SdCard,
+        file: FileEntry,
+        start: u32,
+        len: u32,
+    ) -> Option<Self> {
+        if start > file.size || file.cluster < 2 {
+            return None;
+        }
+        let limit = start.saturating_add(len).min(file.size);
+        let cluster_bytes = fs.sectors_per_cluster * 512;
+        let start_cluster_idx = start / cluster_bytes;
+        let mut cluster = file.cluster;
+        for _ in 0..start_cluster_idx {
+            cluster = fs.fat_next(sd, cluster)?;
+        }
+        let off_in_cluster = start % cluster_bytes;
+        Some(Self {
+            fs: *fs,
+            file,
+            cluster,
+            sector_in_cluster: off_in_cluster / 512,
+            byte_in_sector: (off_in_cluster % 512) as u16,
+            pos: start,
+            limit,
+            sec: [0u8; 512],
+            sec_valid: false,
+            valid: true,
+        })
+    }
+
+    pub fn remaining(&self) -> u32 {
+        self.limit.saturating_sub(self.pos)
+    }
+
+    /// 顺序读取最多 out.len() 字节；返回实际读取字节数 (0 表示结束/错误)
+    pub fn read(&mut self, sd: &mut SdCard, out: &mut [u8]) -> usize {
+        if !self.valid {
+            return 0;
+        }
+        let mut written = 0usize;
+        while written < out.len() && self.pos < self.limit {
+            if !self.sec_valid {
+                let lba = self
+                    .fs
+                    .cluster_lba(self.cluster)
+                    .wrapping_add(self.sector_in_cluster);
+                if !sd.read_block(lba, &mut self.sec) {
+                    self.valid = false;
+                    break;
+                }
+                crate::wwdg_pet();
+                self.sec_valid = true;
+            }
+            let boff = self.byte_in_sector as usize;
+            let remain_file = (self.limit - self.pos) as usize;
+            let n = (512 - boff).min(out.len() - written).min(remain_file);
+            out[written..written + n].copy_from_slice(&self.sec[boff..boff + n]);
+            written += n;
+            self.pos += n as u32;
+            self.byte_in_sector += n as u16;
+            if self.byte_in_sector as usize >= 512 {
+                self.byte_in_sector = 0;
+                self.sec_valid = false;
+                self.sector_in_cluster += 1;
+                if self.sector_in_cluster >= self.fs.sectors_per_cluster {
+                    self.sector_in_cluster = 0;
+                    if self.pos < self.limit {
+                        match self.fs.fat_next(sd, self.cluster) {
+                            Some(next) => self.cluster = next,
+                            None => {
+                                self.valid = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        written
+    }
+}
+
+/// 创建并顺序写入一个 8.3 文件名到指定目录
+pub struct FatFileWriter {
+    fs: Fat32,
+    dir_cluster: u32,
+    dir_slot: DirSlot,
+    first_cluster: u32,
+    last_cluster: u32,
+    sector_in_cluster: u32,
+    alloc_hint: u32,
+    buf: [u8; 512],
+    buf_len: usize,
+    pub file_size: u32,
+}
+
+impl FatFileWriter {
+    /// 确保目录存在 (仅支持根目录下的一级目录，如 "AUDIO")
+    pub fn ensure_dir(sd: &mut SdCard, name83: &[u8; 11]) -> Option<u32> {
+        let fs = Fat32::mount(sd)?;
+        let name = core::str::from_utf8(&name83[0..8]).ok()?.trim_end();
+        let cluster = name.as_bytes();
+        let mut lower = [0u8; 8];
+        for (i, &b) in cluster.iter().enumerate() {
+            lower[i] = if b.is_ascii_uppercase() { b + 32 } else { b };
+        }
+        let s = core::str::from_utf8(&lower[..cluster.len()]).ok()?;
+        if let Some(e) = fs.find_entry_in_dir(sd, fs.root_cluster, s) {
+            if e.attr & 0x10 != 0 && e.cluster >= 2 {
+                return Some(e.cluster);
+            }
+            return None;
+        }
+        // 创建目录: 分配一个全零簇
+        let mut hint = 2u32;
+        let new_cluster = fs.alloc_cluster(sd, &mut hint)?;
+        let zero = [0u8; 512];
+        for s in 0..fs.sectors_per_cluster {
+            if !sd.write_block(fs.cluster_lba(new_cluster) + s, &zero) {
+                return None;
+            }
+            crate::wwdg_pet();
+        }
+        let slot = fs.create_dir_entry(sd, fs.root_cluster, name83, 0x10, new_cluster, 0)?;
+        let _ = slot;
+        Some(new_cluster)
+    }
+
+    /// 在目录 dir_cluster 中新建文件 (8.3 名称，name83 为大写 8+3 原始格式)
+    pub fn create(
+        fs: &Fat32,
+        sd: &mut SdCard,
+        dir_cluster: u32,
+        name83: &[u8; 11],
+        alloc_hint: u32,
+    ) -> Option<Self> {
+        // 目录中已存在同名文件则失败
+        let mut scan_cluster = dir_cluster;
+        let mut guard = 0u32;
+        while scan_cluster >= 2 && guard < 65536 {
+            guard += 1;
+            let base = fs.cluster_lba(scan_cluster);
+            for sec_i in 0..fs.sectors_per_cluster {
+                let mut sec = [0u8; 512];
+                if !sd.read_block(base + sec_i, &mut sec) {
+                    return None;
+                }
+                for e in 0..16 {
+                    let entry = &sec[e * 32..(e + 1) * 32];
+                    if entry[0] == 0x00 {
+                        break;
+                    }
+                    if entry[0] == 0xE5 || entry[11] == 0x0F {
+                        continue;
+                    }
+                    if &entry[0..11] == name83 {
+                        return None;
+                    }
+                }
+            }
+            match fs.fat_next(sd, scan_cluster) {
+                Some(next) => scan_cluster = next,
+                None => break,
+            }
+        }
+        let dir_slot = fs.create_dir_entry(sd, dir_cluster, name83, 0x20, 0, 0)?;
+        Some(Self {
+            fs: *fs,
+            dir_cluster,
+            dir_slot,
+            first_cluster: 0,
+            last_cluster: 0,
+            sector_in_cluster: 0,
+            alloc_hint: alloc_hint.max(2),
+            buf: [0u8; 512],
+            buf_len: 0,
+            file_size: 0,
+        })
+    }
+
+    /// 预先分配第一个簇 (避免录音开始后第一次写入时因 FAT 扫描/更新导致 DMA 溢出)
+    pub fn preallocate_first(&mut self, sd: &mut SdCard) -> bool {
+        if self.first_cluster != 0 {
+            return true;
+        }
+        let Some(c) = self.fs.alloc_cluster(sd, &mut self.alloc_hint) else {
+            return false;
+        };
+        self.first_cluster = c;
+        self.last_cluster = c;
+        self.sector_in_cluster = 0;
+        true
+    }
+
+    fn flush_sector(&mut self, sd: &mut SdCard) -> bool {
+        let spc = self.fs.sectors_per_cluster;
+        if self.first_cluster == 0 {
+            let Some(c) = self.fs.alloc_cluster(sd, &mut self.alloc_hint) else {
+                return false;
+            };
+            self.first_cluster = c;
+            self.last_cluster = c;
+            self.sector_in_cluster = 0;
+        } else if self.sector_in_cluster >= spc {
+            let Some(c) = self.fs.alloc_cluster(sd, &mut self.alloc_hint) else {
+                return false;
+            };
+            if !self.fs.fat_set(sd, self.last_cluster, c) {
+                return false;
+            }
+            self.last_cluster = c;
+            self.sector_in_cluster = 0;
+        }
+        let lba = self
+            .fs
+            .cluster_lba(self.last_cluster)
+            .wrapping_add(self.sector_in_cluster);
+        let ok = sd.write_block(lba, &self.buf);
+        crate::wwdg_pet();
+        if ok {
+            self.sector_in_cluster += 1;
+            self.buf_len = 0;
+        }
+        ok
+    }
+
+    /// 顺序写入数据并自动按 512 字节扇区刷写
+    pub fn write(&mut self, sd: &mut SdCard, mut data: &[u8]) -> bool {
+        while !data.is_empty() {
+            let n = (512 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + n].copy_from_slice(&data[..n]);
+            self.buf_len += n;
+            self.file_size = self.file_size.saturating_add(n as u32);
+            data = &data[n..];
+            if self.buf_len == 512 && !self.flush_sector(sd) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 刷新剩余不足一扇区的数据，并更新目录项 (first_cluster / file_size)
+    pub fn finalize(&mut self, sd: &mut SdCard) -> bool {
+        if self.buf_len > 0 {
+            for b in &mut self.buf[self.buf_len..] {
+                *b = 0;
+            }
+            if !self.flush_sector(sd) {
+                return false;
+            }
+        }
+        if self.first_cluster == 0 {
+            // 空文件: 分配一个簇 (某些 FAT 工具不接受 first_cluster=0 的文件)
+            let Some(c) = self.fs.alloc_cluster(sd, &mut self.alloc_hint) else {
+                return false;
+            };
+            self.first_cluster = c;
+            let zero = [0u8; 512];
+            if !sd.write_block(self.fs.cluster_lba(c), &zero) {
+                return false;
+            }
+        }
+        self.fs
+            .update_dir_entry(sd, self.dir_slot, self.first_cluster, self.file_size)
+    }
+
+    /// 录音结束: 刷新数据、更新目录项、回填 WAV 头中的 RIFF/data 大小
+    pub fn finalize_wav(&mut self, sd: &mut SdCard) -> bool {
+        if self.file_size < 44 {
+            // 无有效 WAV 头
+            return self.finalize(sd);
+        }
+        let data_size = self.file_size - 44;
+        if !self.finalize(sd) {
+            return false;
+        }
+        let lba = self.fs.cluster_lba(self.first_cluster);
+        let mut sec = [0u8; 512];
+        if !sd.read_block(lba, &mut sec) {
+            return false;
+        }
+        wr32(&mut sec, 4, data_size.wrapping_add(36));
+        wr32(&mut sec, 40, data_size);
+        if !sd.write_block(lba, &sec) {
+            return false;
+        }
+        crate::wwdg_pet();
+        true
+    }
+}
+
+impl Fat32 {
+    fn fat_get(&self, sd: &mut SdCard, cluster: u32) -> Option<u32> {
+        let fat_off = cluster.checked_mul(4)?;
+        let sec = self.fat_lba + fat_off / 512;
+        let idx = ((fat_off % 512) / 4) as usize;
+        let mut b = [0u8; 512];
+        if !sd.read_block(sec, &mut b) {
+            return None;
+        }
+        Some(rd32(&b, idx * 4) & FAT_MASK)
+    }
+
+    fn fat_set(&self, sd: &mut SdCard, cluster: u32, value: u32) -> bool {
+        let Some(fat_off) = cluster.checked_mul(4) else {
+            return false;
+        };
+        let sec = self.fat_lba + fat_off / 512;
+        let idx = ((fat_off % 512) / 4) as usize;
+        let mut b = [0u8; 512];
+        for f in 0..self.num_fats {
+            let s = sec + f * self.fat_sectors;
+            if !sd.read_block(s, &mut b) {
+                return false;
+            }
+            let old = rd32(&b, idx * 4);
+            let new = (old & !FAT_MASK) | (value & FAT_MASK);
+            wr32(&mut b, idx * 4, new);
+            if !sd.write_block(s, &b) {
+                return false;
+            }
+            crate::wwdg_pet();
+        }
+        true
+    }
+
+    fn alloc_cluster(&self, sd: &mut SdCard, hint: &mut u32) -> Option<u32> {
+        let total = self.fat_sectors.checked_mul(128)?;
+        let start = (*hint).max(2);
+        let mut c = start;
+        for _ in 0..total {
+            if c >= total {
+                c = 2;
+                if total <= 3 {
+                    break;
+                }
+            }
+            if c < 2 {
+                c = 2;
+            }
+            if self.fat_get(sd, c) == Some(0) {
+                if !self.fat_set(sd, c, FAT_EOC) {
+                    return None;
+                }
+                *hint = if c + 1 < total { c + 1 } else { 2 };
+                return Some(c);
+            }
+            c += 1;
+        }
+        None
+    }
+
+    /// 在目录中查找空闲 32 字节目录项 (0xE5 或 0x00)；不足时扩展目录簇
+    fn find_free_dir_slot(&self, sd: &mut SdCard, dir_cluster: u32) -> Option<DirSlot> {
+        let mut cluster = dir_cluster;
+        let mut prev_cluster = dir_cluster;
+        let mut guard = 0u32;
+        while cluster >= 2 && guard < 65536 {
+            guard += 1;
+            let base = self.cluster_lba(cluster);
+            for sec_i in 0..self.sectors_per_cluster {
+                let mut sec = [0u8; 512];
+                if !sd.read_block(base + sec_i, &mut sec) {
+                    return None;
+                }
+                for e in 0..16 {
+                    let b0 = sec[e * 32];
+                    let attr = sec[e * 32 + 11];
+                    if b0 == 0x00 || (b0 == 0xE5) {
+                        // 优先使用 0x00 之后的空位? 直接复用该槽即可
+                        return Some(DirSlot {
+                            sector: base + sec_i,
+                            offset: (e * 32) as u16,
+                        });
+                    }
+                    let _ = attr;
+                }
+            }
+            prev_cluster = cluster;
+            match self.fat_next(sd, cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        // 目录簇已满: 分配新簇并零初始化，链接到目录链
+        let mut hint = 2u32;
+        // 从目录最后簇附近开始找空闲簇可减少扫描，但简单起见从 2 开始
+        let new_c = self.alloc_cluster(sd, &mut hint)?;
+        let zero = [0u8; 512];
+        for s in 0..self.sectors_per_cluster {
+            if !sd.write_block(self.cluster_lba(new_c) + s, &zero) {
+                return None;
+            }
+            crate::wwdg_pet();
+        }
+        if !self.fat_set(sd, prev_cluster, new_c) {
+            return None;
+        }
+        Some(DirSlot {
+            sector: self.cluster_lba(new_c),
+            offset: 0,
+        })
+    }
+
+    fn create_dir_entry(
+        &self,
+        sd: &mut SdCard,
+        dir_cluster: u32,
+        name83: &[u8; 11],
+        attr: u8,
+        first_cluster: u32,
+        size: u32,
+    ) -> Option<DirSlot> {
+        let slot = self.find_free_dir_slot(sd, dir_cluster)?;
+        let mut sec = [0u8; 512];
+        if !sd.read_block(slot.sector, &mut sec) {
+            return None;
+        }
+        let off = slot.offset as usize;
+        for b in &mut sec[off..off + 32] {
+            *b = 0;
+        }
+        sec[off..off + 11].copy_from_slice(name83);
+        sec[off + 11] = attr;
+        // 固定合法 DOS 时间: 2026-01-01 00:00:00
+        let date: u16 = ((2026u16 - 1980) << 9) | (1 << 5) | 1;
+        wr16(&mut sec, off + 14, 0); // CrtTime
+        wr16(&mut sec, off + 16, date); // CrtDate
+        wr16(&mut sec, off + 18, date); // LstAccDate
+        wr16(&mut sec, off + 20, (first_cluster >> 16) as u16);
+        wr16(&mut sec, off + 22, 0); // WrtTime
+        wr16(&mut sec, off + 24, date); // WrtDate
+        wr16(&mut sec, off + 26, first_cluster as u16);
+        wr32(&mut sec, off + 28, size);
+        if !sd.write_block(slot.sector, &sec) {
+            return None;
+        }
+        crate::wwdg_pet();
+        Some(slot)
+    }
+
+    fn update_dir_entry(
+        &self,
+        sd: &mut SdCard,
+        slot: DirSlot,
+        first_cluster: u32,
+        size: u32,
+    ) -> bool {
+        let mut sec = [0u8; 512];
+        if !sd.read_block(slot.sector, &mut sec) {
+            return false;
+        }
+        let off = slot.offset as usize;
+        wr16(&mut sec, off + 20, (first_cluster >> 16) as u16);
+        wr16(&mut sec, off + 26, first_cluster as u16);
+        wr32(&mut sec, off + 28, size);
+        if !sd.write_block(slot.sector, &sec) {
+            return false;
+        }
+        crate::wwdg_pet();
+        true
+    }
+}
+
+/// 解析 WAV 头 (RIFF/fmt/data)，支持 PCM 16-bit 44.1kHz 单声道/立体声
+pub fn parse_wav(fs: &Fat32, sd: &mut SdCard, file: FileEntry) -> Option<WavInfo> {
+    if file.size < 44 {
+        return None;
+    }
+    let mut hdr = [0u8; 512];
+    let n = fs.read_file_into(sd, file, &mut hdr)?;
+    if n < 44 || &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut fmt_ok = false;
+    let mut channels = 0u8;
+    let mut frame_bytes = 0u8;
+    while pos + 8 <= n {
+        let id = &hdr[pos..pos + 4];
+        let csize = rd32(&hdr, pos + 4) as usize;
+        let body = pos + 8;
+        if id == b"fmt " {
+            if body + 16 > n {
+                return None;
+            }
+            let audio_format = rd16(&hdr, body);
+            let ch = rd16(&hdr, body + 2);
+            let rate = rd32(&hdr, body + 4);
+            let byte_rate = rd32(&hdr, body + 8);
+            let block_align = rd16(&hdr, body + 12);
+            let bits = rd16(&hdr, body + 14);
+            if audio_format != 1
+                || !(ch == 1 || ch == 2)
+                || rate != 44_100
+                || bits != 16
+                || block_align != ch * 2
+                || byte_rate != rate * block_align as u32
+            {
+                return None;
+            }
+            channels = ch as u8;
+            frame_bytes = block_align as u8;
+            fmt_ok = true;
+        } else if id == b"data" {
+            if !fmt_ok {
+                return None;
+            }
+            let off = body as u32;
+            if off > file.size {
+                return None;
+            }
+            let avail = file.size - off;
+            let size = (csize as u32).min(avail);
+            if size < frame_bytes as u32 {
+                return None;
+            }
+            return Some(WavInfo {
+                channels,
+                data_offset: off,
+                data_size: size,
+                frame_bytes,
+            });
+        }
+        // chunk 大小按偶数字节对齐
+        let step = csize + (csize & 1);
+        if body + step > n {
+            // 头中 chunk 超过 512 字节: 当前测试文件无此情况，拒绝
+            return None;
+        }
+        pos = body + step;
+    }
+    None
+}
+
+/// 生成 8.3 原始目录项名称 (11 字节大写)；base 最多 8 字符，ext 最多 3 字符
+pub fn make_name83(base: &[u8], ext: &[u8]) -> Option<[u8; 11]> {
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+    let mut out = [b' '; 11];
+    for (i, &b) in base.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return None;
+        }
+        out[i] = b.to_ascii_uppercase();
+    }
+    for (i, &b) in ext.iter().enumerate() {
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return None;
+        }
+        out[8 + i] = b.to_ascii_uppercase();
+    }
+    Some(out)
 }
