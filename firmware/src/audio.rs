@@ -3,8 +3,9 @@
 //! 音频播放/录音任务 (实验 30/31)
 //! - SAI1 Block A: Master TX (44.1kHz/16bit/立体声，PLLSAI2 提供 45.142857MHz SAI 时钟)
 //! - SAI1 Block B: Slave RX 同步录音 (录音时使用)
-//! - 使用未使用的 SRAM2 (0x10004000 起) 存放 DMA 环形缓冲与 PCM 转换缓冲，避免占用主 SRAM 栈。
+//! - 缓冲区放在链接器管理的 RAM2 `.ram2` 段中，避免占用主 SRAM 栈；启动时由 ram2::clear_all() 清零。
 
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use embassy_stm32::Peri;
@@ -42,14 +43,40 @@ pub const ERR_SD: i32 = 4;
 pub const ERR_REC_NAME: i32 = 5;
 pub const ERR_MIC: i32 = 6;
 
-const AUDIO_CHUNK_ADDR: usize = 0x1000_4100; // [u8; 1024]
-const AUDIO_PCM_ADDR: usize = 0x1000_4500; // [u16; 512]
-const AUDIO_REC_TX_ADDR: usize = 0x1000_4900; // [u16; 256] 录音模式发送全 0 提供时钟
-const AUDIO_RING_ADDR: usize = 0x1000_5000; // [u16; 6144] 播放 TX / 录音 RX 共用
 const CHUNK_BYTES: usize = 1024;
 const CHUNK_U16: usize = 512; // 1024 bytes / 2
 const RING_U16: usize = 6144; // 12KB = 69.7ms 立体声
 const REC_TX_RING_U16: usize = 256;
+
+#[repr(align(8))]
+struct Ram2Buf<T, const N: usize>(UnsafeCell<[T; N]>);
+unsafe impl<T, const N: usize> Sync for Ram2Buf<T, N> {}
+
+#[unsafe(link_section = ".ram2")]
+static AUDIO_CHUNK: Ram2Buf<u8, CHUNK_BYTES> = Ram2Buf(UnsafeCell::new([0u8; CHUNK_BYTES]));
+#[unsafe(link_section = ".ram2")]
+static AUDIO_PCM: Ram2Buf<u16, CHUNK_U16> = Ram2Buf(UnsafeCell::new([0u16; CHUNK_U16]));
+#[unsafe(link_section = ".ram2")]
+static AUDIO_REC_TX: Ram2Buf<u16, REC_TX_RING_U16> =
+    Ram2Buf(UnsafeCell::new([0u16; REC_TX_RING_U16]));
+#[unsafe(link_section = ".ram2")]
+static AUDIO_RING: Ram2Buf<u16, RING_U16> = Ram2Buf(UnsafeCell::new([0u16; RING_U16]));
+
+fn audio_chunk_ptr() -> *mut u8 {
+    AUDIO_CHUNK.0.get().cast::<u8>()
+}
+
+fn audio_pcm_ptr() -> *mut u16 {
+    AUDIO_PCM.0.get().cast::<u16>()
+}
+
+fn audio_rec_tx_ptr() -> *mut u16 {
+    AUDIO_REC_TX.0.get().cast::<u16>()
+}
+
+fn audio_ring_ptr() -> *mut u16 {
+    AUDIO_RING.0.get().cast::<u16>()
+}
 const MAX_TRACKS: usize = 32;
 const MAX_REC_SCAN: u16 = 99;
 
@@ -237,11 +264,11 @@ async fn open_track(
 }
 
 fn acquire_pcm() -> &'static mut [u16] {
-    unsafe { core::slice::from_raw_parts_mut(AUDIO_PCM_ADDR as *mut u16, CHUNK_U16) }
+    unsafe { core::slice::from_raw_parts_mut(audio_pcm_ptr(), CHUNK_U16) }
 }
 
 fn acquire_bytes() -> &'static mut [u8] {
-    unsafe { core::slice::from_raw_parts_mut(AUDIO_CHUNK_ADDR as *mut u8, CHUNK_BYTES) }
+    unsafe { core::slice::from_raw_parts_mut(audio_chunk_ptr(), CHUNK_BYTES) }
 }
 
 async fn run_playback(
@@ -257,9 +284,9 @@ async fn run_playback(
 ) {
     // 清空 TX DMA 环形缓冲为 0，确保欠载时输出静音而不是杂音
     unsafe {
-        core::ptr::write_bytes(AUDIO_RING_ADDR as *mut u8, 0, RING_U16 * 2);
+        core::ptr::write_bytes(audio_ring_ptr() as *mut u8, 0, RING_U16 * 2);
     }
-    let tx_buf = unsafe { core::slice::from_raw_parts_mut(AUDIO_RING_ADDR as *mut u16, RING_U16) };
+    let tx_buf = unsafe { core::slice::from_raw_parts_mut(audio_ring_ptr(), RING_U16) };
     let (sub_a, _sub_b) = sai::split_subblocks(unsafe { sai_peri.clone_unchecked() });
     let mut tx: Sai<'static, SAI1, u16> = Sai::new_asynchronous_with_mclk(
         sub_a,
@@ -522,12 +549,11 @@ async fn run_recording(
 
     // 清零 TX(录音时钟)/RX DMA 缓冲
     unsafe {
-        core::ptr::write_bytes(AUDIO_REC_TX_ADDR as *mut u8, 0, REC_TX_RING_U16 * 2);
-        core::ptr::write_bytes(AUDIO_RING_ADDR as *mut u8, 0, RING_U16 * 2);
+        core::ptr::write_bytes(audio_rec_tx_ptr() as *mut u8, 0, REC_TX_RING_U16 * 2);
+        core::ptr::write_bytes(audio_ring_ptr() as *mut u8, 0, RING_U16 * 2);
     }
-    let tx_buf =
-        unsafe { core::slice::from_raw_parts_mut(AUDIO_REC_TX_ADDR as *mut u16, REC_TX_RING_U16) };
-    let rx_buf = unsafe { core::slice::from_raw_parts_mut(AUDIO_RING_ADDR as *mut u16, RING_U16) };
+    let tx_buf = unsafe { core::slice::from_raw_parts_mut(audio_rec_tx_ptr(), REC_TX_RING_U16) };
+    let rx_buf = unsafe { core::slice::from_raw_parts_mut(audio_ring_ptr(), RING_U16) };
     let (sub_a, sub_b) = sai::split_subblocks(unsafe { sai_peri.clone_unchecked() });
     let mut tx: Sai<'static, SAI1, u16> = Sai::new_asynchronous_with_mclk(
         sub_a,
@@ -572,7 +598,7 @@ async fn run_recording(
     LAST_ERR.store(ERR_NONE, Ordering::Relaxed);
     defmt::info!("AUDIO: recording AUDIO/REC{:03}.WAV", rec_idx as u32);
 
-    let pcm = unsafe { core::slice::from_raw_parts_mut(AUDIO_PCM_ADDR as *mut u16, CHUNK_U16) };
+    let pcm = acquire_pcm();
     let bytes = acquire_bytes();
     let mut stop = false;
     let mut overruns = 0u32;
@@ -673,13 +699,10 @@ pub async fn audio_task(
     dma_rx: Peri<'static, DMA2_CH2>,
     sd_mutex: &'static Mutex<CriticalSectionRawMutex, SdCard>,
 ) {
-    // 音频缓冲区位于 RAM2 0x10004100..0x10008000；清零 chunk/pcm 区
+    // 清零音频 chunk / pcm 临时缓冲 (静态缓冲位于链接器管理的 RAM2 .ram2 段)
     unsafe {
-        core::ptr::write_bytes(
-            AUDIO_CHUNK_ADDR as *mut u8,
-            0,
-            0x1000_5000 - AUDIO_CHUNK_ADDR,
-        );
+        core::ptr::write_bytes(audio_chunk_ptr(), 0, CHUNK_BYTES);
+        core::ptr::write_bytes(audio_pcm_ptr() as *mut u8, 0, CHUNK_U16 * 2);
     }
     STATE.store(STATE_IDLE, Ordering::Relaxed);
     loop {

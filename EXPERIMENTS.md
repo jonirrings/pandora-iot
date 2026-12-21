@@ -13,7 +13,7 @@
 - 官方 1–36 例程：**35 个完成，0 个部分完成，0 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 379 KB`、`data ≈ 1.5 KB`、`bss ≈ 83 KB`（应用 Flash 分区 446 KB + 2 KB EEPROM 保留页 / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 379 KB`、`data ≈ 1.5 KB`、主 RAM `bss ≈ 83 KB`（链接器管理的 RAM2 `.ram2` 段 31,440 B，`size` 合计 bss≈114 KB）（应用 Flash 分区 446 KB + 2 KB EEPROM 保留页 / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -70,8 +70,8 @@
 - 时间同步：支持桌面端 TCP `$TIME` 与 NTP (SNTP) 客户端；NTP 服务器优先取 `ntp_server`，其次 DHCP option 42，未提供时回退 `ntp.aliyun.com`；自动/手动（NET 页 KEY1）对时
 - 15 页界面与 KEY1/WK_UP 双动作：IMU(遥测 / RAW-SCALED)、SYS(LED 开关 / LED 模式)、NET(WiFi 连接-NTP 对时 / TCP PING)、ENV(DAC 开关 / DAC 步进)、IR(清空 / HOLD)、BUZZ(120ms / 500ms)、ZH(配色 / 示例文本)、IMG(下一张 / 上一张)、PLAY(播放暂停 / 下一曲)、REC(录音停止保存 / 播放最后录音)、PWM(自动扫描开关 / 手动占空比 +100)、DMA(64B / 128B USART1 DMA 发送)、IRTX(POWER / 下一测试键)、EEPROM(写入测试文本 / 回读)、DSP(运行 / 切换预设)；页脚分两行显示 K1 与 WK_UP 动作，离开 PWM 页面自动停机
 - 中文显示：UTF-8 字符串直接解析 Unicode 码点，16×16 点阵从 W25Q128 0x200000 查询；字库来源 Noto Sans CJK SC，覆盖 GBK/CP936 可解码的 21,791 个 BMP 字符，生成脚本 `scripts/gen_unicode_font.py`
-- 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作内存放未使用的 32KB SRAM2，主机端与 PIL 解码平均误差约 2–4/255
-- 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲与 PCM 转换缓冲复用 SRAM2 0x10004100..0x10008000；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
+- 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作区通过 `.ram2` 段放在 RAM2，主机端与 PIL 解码平均误差约 2–4/255
+- 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲、PCM 转换缓冲、录音时钟 TX 缓冲与 WAV chunk 缓冲均为 `.ram2` 段静态对象，由链接器统一分配在 RAM2；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
 - 界面：新增页面使用英文标签；顶部页码右对齐适配两位数；页脚两行 (`K1` / `WK_UP`)；内容区 y24..205
 - USMART 命令行：USART1 中断接收环形缓冲 (256B) + USB CDC ACM 通道缓冲；命令在 `shell.rs` 解析执行，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示、WiFi 按需连接 `wifi join/status` 及 FAT32 `ls/stat/rm/rmdir/df`；输入字节实时回显到来源通道（UART1 或 CDC），支持退格 `0x08/0x7F` 擦除与 CR/LF 换行；USART1 RX=PA10 上拉
 - 遥测网络化：`$IMU`/`$ENV`/`$SYS`/`$BOOT`/`$LOG` 仅经 TCP 发送；UART1 仅保留调试/USMART 交互，USB CDC ACM 提供命令行串口
@@ -104,7 +104,7 @@
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
 - Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 446KB（当前约 379KB），末尾 2KB 页 `0x0807F800` 保留给实验 24 内部 Flash EEPROM（Bootloader APP_MAX_SIZE=446KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
-- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 379 KB/446 KB，主 SRAM 剩余约 11 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
+- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 379 KB/446 KB，主 SRAM 剩余约 11 KiB（含栈），32 KiB RAM2 由链接脚本 `.ram2 (NOLOAD)` 段统一管理（当前静止对象合计 31,440 B：JPEG 工作区 + 音频 chunk/PCM/录音时钟/共享环形缓冲，剩余约 1.3 KB；链接器溢出会直接报错）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

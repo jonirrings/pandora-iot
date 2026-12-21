@@ -2,13 +2,15 @@
 
 //! 轻量级基线 JPEG (SOF0, 8-bit, Huffman, 1/3 分量) 解码器
 //! 支持 240x240、4:4:4 / 4:2:2 / 4:2:0 采样，单次交错扫描，无重启间隔。
-//! 解码工作内存放在未使用的 SRAM2 (0x10000000)，逐 MCU 行输出 RGB565 行，
+//! 解码工作内存放在链接器管理的 RAM2 `.ram2` 段中，逐 MCU 行输出 RGB565 行，
 //! 不需要整帧缓冲。
+
+use core::cell::UnsafeCell;
+use core::mem::MaybeUninit;
 
 pub const IMG_WIDTH: usize = 240;
 pub const IMG_HEIGHT: usize = 240;
 const PLANE_BYTES: usize = 12 * 1024;
-const RAM2_BASE: usize = 0x1000_0000;
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -630,10 +632,18 @@ fn rgb565(r: i32, g: i32, b: i32) -> u16 {
     ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
 }
 
+/// JPEG 解码工作区放在链接器管理的 `.ram2` (RAM2) 段中
+#[repr(align(8))]
+struct JpegWorkCell(UnsafeCell<MaybeUninit<JpegWork>>);
+unsafe impl Sync for JpegWorkCell {}
+
+#[unsafe(link_section = ".ram2")]
+static JPEG_WORK: JpegWorkCell = JpegWorkCell(UnsafeCell::new(MaybeUninit::uninit()));
+
 /// 解码 JPEG 数据并逐行回调 RGB565 像素 (240 宽)；回调返回 false 中止。
 pub fn decode<F: FnMut(u16, &[u16]) -> bool>(data: &[u8], emit: F) -> bool {
     unsafe {
-        let ptr = RAM2_BASE as *mut JpegWork;
+        let ptr = JPEG_WORK.0.get() as *mut JpegWork;
         core::ptr::write_bytes(ptr as *mut u8, 0, core::mem::size_of::<JpegWork>());
         decode_with_work(data, &mut *ptr, emit)
     }

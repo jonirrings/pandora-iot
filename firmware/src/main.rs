@@ -49,6 +49,7 @@ mod net;
 mod picture;
 mod power;
 mod pwm;
+mod ram2;
 mod sd_card;
 mod shell;
 mod state;
@@ -186,6 +187,8 @@ async fn main(sp: Spawner) {
     // SAI1 音频时钟选择 PLLSAI2_P
     config.rcc.mux.sai1sel = embassy_stm32::rcc::mux::Sai1sel::PLLSAI2_P;
     let p = embassy_stm32::init(config);
+    // RAM2 .ram2 NOLOAD 段启动清零 (JPEG/音频静态缓冲由链接器分配在 RAM2)
+    ram2::clear_all();
 
     // RNG 硬件随机数: 生成 TCP 随机种子并打印样例
     let mut rng = Rng::new(p.RNG, RngIrqs);

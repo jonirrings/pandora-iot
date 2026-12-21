@@ -14,7 +14,7 @@
 ├── bootloader/                # 串口 IAP Bootloader (Flash 64KB @0x08000000)
 ├── firmware/                  # STM32L475VE 应用固件 (no_std + Embassy, @0x08010000)
 │   ├── .cargo/config.toml     # 在 firmware/ 下默认交叉编译目标
-│   ├── memory.x               # 应用 Flash 0x08010000 / 448KB
+│   ├── memory.x               # 链接脚本片段: Flash 0x08010000 / 446KB、RAM、RAM2 .ram2 段
 │   ├── Cargo.toml
 │   ├── build.rs               # 编译 C shim + 链接 WICED AP6181 静态库
 │   ├── memory.x               # 512K Flash / 96K RAM / 32K RAM2
@@ -23,6 +23,7 @@
 │   └── src/
 │       ├── main.rs            # 启动流程、主循环、按键、遥测、热插拔
 │       ├── state.rs           # 全局原子状态、页面常量、SysInfo、LineBuf
+│       ├── ram2.rs            # RAM2 .ram2 NOLOAD 段启动清零
 │       ├── power.rs           # 待机/STOP2 时钟恢复、TIM4/RGB/EXTI 中断
 │       ├── ui.rs              # LCD 页面绘制、页眉页脚、时间换算
 │       ├── storage.rs         # TF 挂载后配置/字库/WiFi 固件与 Flash 写入
@@ -78,7 +79,8 @@
 - LCD 文本字符级脏更新：驱动缓存 8x16 ASCII / 16x16 中文字符单元 (512 项/4KB)，按 Unicode 码点缓存，未变化的字符/颜色跳过 SPI 写入
 - 页面操作统一为双动作：KEY0=下一页、KEY2=上一页；每页 KEY1 + WK_UP 各绑定一个页面动作，页脚两行分别显示 `K1:` 与 `WK_UP:` 提示，内容区 y24..205，页脚 y206..239
 - 汉字显示（实验 28）：UTF-8 字符串直接按 Unicode 查 PFNT 16x16 点阵（W25Q128 字库分区），缺失字模显示空心方框
-- 图片显示（实验 29）：240×240 24-bit BMP 逐行流式显示；基线 JPEG (SOF0/8-bit/1 或 3 分量/4:4:4/4:2:2/4:2:0，≤32KB) 使用自研轻量解码器逐 MCU 行输出 RGB565，工作内存复用 32KB SRAM2
+- 图片显示（实验 29）：240×240 24-bit BMP 逐行流式显示；基线 JPEG (SOF0/8-bit/1 或 3 分量/4:4:4/4:2:2/4:2:0，≤32KB) 使用自研轻量解码器逐 MCU 行输出 RGB565，工作内存放在链接器管理的 RAM2 `.ram2` 段
+- RAM2 规范化：`memory.x` 通过 `INSERT AFTER .uninit` 定义 `.ram2 (NOLOAD)` 段并加链接期溢出断言；JPEG 工作区与音频 chunk/PCM/录音时钟/环形缓冲改为 `#[unsafe(link_section = ".ram2")]` 静态对象，启动时 `ram2::clear_all()` 清零，ELF/map 中可直接看到各缓冲区符号与地址
 - 音乐播放（实验 30）：ES8388 (I2C) + SAI1 Block A I2S (PLLSAI2 45.14MHz，44.1kHz/16-bit/立体声)，从 TF 卡流式播放 WAV PCM，支持播放/暂停、自动切下一曲；播放列表为 `AUDIO/TONE.CHORD/STEREO.WAV` + 自动发现的 `AUDIO/REC###.WAV` 录音
 - 录音机（实验 31）：ES8388 差分 MIC 输入 + SAI1 Block B 同步接收 (44.1kHz/16-bit/立体声)，新增 FAT32 文件创建/簇分配/扇区写入/目录更新与 WAV 头回填，保存到 `AUDIO/REC###.WAV`，最长 120 秒；录音结束后可在第 9 页作为曲目播放
 - 遥控器 VOL+/VOL-：调节 ES8388 耳机输出音量 (0..33 级，每步 2 级，-30dB..+3dB)，UP/DOWN/LEFT/RIGHT 翻页
