@@ -59,10 +59,11 @@
 
 ## 固件已实现功能
 
-- ICM20608 六轴传感器采集，LCD 10 页显示 + KEY0/1/2 操作
+- ICM20608 六轴传感器采集，LCD 15 页显示 + KEY0/1/2 操作
 - 遥测仅走网络：TCP 客户端输出 `$IMU` (六轴/温度)、`$ENV` (AHT10/AP3216C/ADC/DAC)、`$SYS` (时间/页面/音频/存储)、`$EXP` (PWM/DMA/EEPROM/DSP/IR TX)、`$BOOT` (复位源，连接后补发)、`$LOG` (USB MSC 状态)；UART1 (PA9 TX / PA10 RX，115200) 专用于开发调试/USMART，不输出遥测帧
 - W25Q128 QSPI Flash、SD/TF 卡 SPI、FAT32 读写：加载配置/WiFi 镜像/Noto Sans CJK Unicode 字库/图片，并创建/写入 WAV 录音文件（WiFi 镜像不嵌入 MCU 固件，由 TF 卡同步到 W25Q128 0x180000；字库同步到 0x200000）
-- AP6181 (BCM43362) SDIO WiFi：固件加载、NVRAM、扫描、WPA2 STA 连接
+- AP6181 (BCM43362) SDIO WiFi：固件加载、NVRAM、扫描、WPA2 STA 连接；启动时仅做本地硬件初始化，扫描/连接在进入主界面后由 NET 页 KEY1 或 `wifi join` 触发，不阻塞启动
+- 启动进度界面：逐行显示 LCD/ICM20608/AHT10/AP3216C/ES8388/IR RX/ADC-DAC-TIM/USART1/W25Q128/TF/扩展模块(Exp)/WiFi AP6181 的初始化状态，完成后立即进入主界面 (网络无需连接成功)
 - 网络：DHCPv4（携带 Host Name option 12，路由器可显示设备名）、IPv6 SLAAC、DNS A/AAAA 域名解析、TCP 客户端 (支持域名/IPv4/IPv6 目标)
 - USB OTG FS 复合设备（实验 35/36）：MSC (TF 卡 U 盘，CMD18/CMD25 多块读写 + 批量 Bulk IN) + USB CDC ACM 虚拟串口 (命令行)；PLLSAI1 提供 48MHz USB 时钟；5 个非控制端点满配，Bulk IN FIFO 调整为 384B 以适配 320-word 共享 FIFO；使用单一 5V 电源，避免 ST-Link 与 OTG 同时供电
 - 系统：硬件 RNG、RTC (LSE 走时，内部 UTC，标题栏显示本地时间 + `UTC+8` 时区标记)、EXTI 按键中断、IWDG (5s) + WWDG (25ms)、TIM4 4Hz 更新中断（1Hz 计数）、ADC (VREFINT/内部温度)、DAC (PA4 阶梯输出)
@@ -81,11 +82,11 @@
 - 音乐播放（实验 30）：ES8388 (I2C) + SAI1 Block A I2S (PLLSAI2 45.14MHz，44.1kHz/16-bit/立体声)，从 TF 卡流式播放 WAV PCM，支持播放/暂停、自动切下一曲；播放列表为 `AUDIO/TONE.CHORD/STEREO.WAV` + 自动发现的 `AUDIO/REC###.WAV` 录音
 - 录音机（实验 31）：ES8388 差分 MIC 输入 + SAI1 Block B 同步接收 (44.1kHz/16-bit/立体声)，新增 FAT32 文件创建/簇分配/扇区写入/目录更新与 WAV 头回填，保存到 `AUDIO/REC###.WAV`，最长 120 秒；录音结束后可在第 9 页作为曲目播放
 - 遥控器 VOL+/VOL-：调节 ES8388 耳机输出音量 (0..33 级，每步 2 级，-30dB..+3dB)，UP/DOWN/LEFT/RIGHT 翻页
-- USMART 风格命令行（实验 11）：USART1 115200 (PA9 TX / PA10 RX，中断环形缓冲) 与 USB CDC ACM 虚拟串口共用同一命令行；输入字符实时回显到来源通道（支持退格删除、CR/LF 换行），支持 `help`/`status`/`page`/`vol`/`play`/`pause`/`stop`/`next`/`lastrec`/`rec`/`led`/`dac`/`beep`/`ntp`/`ping`/`imu`，FAT32 命令 `ls [dir]`/`stat <path>`/`rm <file>`/`rmdir <dir>`/`df`，以及 `pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status`、`dma [bytes]`、`ir [clear]`、`irtx [key] [repeats]`、`ee [read|write <text>|clear]`、`dsp`
-- 10 页界面与双按键动作（KEY0/KEY2 保持翻页）：
+- USMART 风格命令行（实验 11）：USART1 115200 (PA9 TX / PA10 RX，中断环形缓冲) 与 USB CDC ACM 虚拟串口共用同一命令行；输入字符实时回显到来源通道（支持退格删除、CR/LF 换行），支持 `help`/`status`/`page`/`vol`/`play`/`pause`/`stop`/`next`/`lastrec`/`rec`/`led`/`dac`/`beep`/`ntp`/`ping`/`imu`/`wifi [join|status]`，FAT32 命令 `ls [dir]`/`stat <path>`/`rm <file>`/`rmdir <dir>`/`df`，以及 `pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status`、`dma [bytes]`、`ir [clear]`、`irtx [key] [repeats]`、`ee [read|write <text>|clear]`、`dsp`
+- 15 页界面与双按键动作（KEY0/KEY2 保持翻页，后 5 页对应实验 9/17/22/24/33）：
   1. IMU：六轴/温度数据；KEY1 开关网络遥测 (TCP `$IMU`/`$ENV`/`$SYS`)；WK_UP 切换原始值 RAW / 物理单位 SCALED (mg, dps)
   2. SYS：外设/TF/配置/WiFi 固件/RGB/网络遥测/复位源；KEY1 开关 RGB LED；WK_UP 循环 LED 模式 AUTO/RED/GREEN/BLUE
-  3. NET：网络状态 + 时间/NTP 状态；KEY1 立即触发 NTP 对时；WK_UP 经 TCP 发送 `$PING`
+  3. NET：网络状态 + 时间/NTP 状态；KEY1 未连接时触发 WiFi 扫描/连接，已连接后立即触发 NTP 对时；WK_UP 经 TCP 发送 `$PING`
   4. ENV：AHT10/AP3216C/ADC/DAC/TIM4/RNG；KEY1 开关 DAC 阶梯输出；WK_UP DAC 手动步进 +512
   5. IR：NEC 红外状态；KEY1 清空统计；WK_UP 冻结/继续动态刷新 (HOLD)
   6. BUZZ：蜂鸣器说明与按键测试；KEY1 短响 120ms；WK_UP 短响 500ms（按住/连续触发忽略）
@@ -93,8 +94,13 @@
   8. IMG：图片显示实验 (BMP/JPEG)；KEY1 下一张；WK_UP 上一张
   9. PLAY：WAV 音乐播放（内置 TONE/CHORD/STEREO + 自动发现的 `AUDIO/REC###.WAV`）；KEY1 播放/暂停；WK_UP 下一曲
  10. REC：录音机；KEY1 开始/停止并保存 `AUDIO/REC###.WAV`（播放上次录音时按 KEY1 可停止）；WK_UP 播放最后一段录音
-- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 翻页；VOL+/VOL- 调节 ES8388 音量
-- 界面文字使用英文标签（第 7 页保留中文示例文本用于验证字库）；顶部页码右对齐，`10/10` 不超出屏幕
+ 11. PWM (Exp 9)：TIM5 CH1/CH2 占空比/模式/正反转状态；KEY1 开关 500..1000 自动扫描；WK_UP 手动 CH1 占空比 +100（离开页面自动停机）
+ 12. DMA (Exp 17)：DMA1_CH4 USART1 TX 测试状态；KEY1 发送 64B；WK_UP 发送 128B，显示字节数/耗时/PASS-FAIL
+ 13. IRTX (Exp 22)：PB0 38kHz NEC 发射与接收自检状态；KEY1 发送 POWER(162)；WK_UP 循环发送下一测试键
+ 14. EEPROM (Exp 24)：0x0807F800 保留页状态/长度/文本；KEY1 写入递增测试文本；WK_UP 回读显示
+ 15. DSP (Exp 33)：128 点 FFT 三峰值/FIR 结果/耗时；KEY1 运行当前预设；WK_UP 切换 3 组测试信号预设并运行
+- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 在 15 页间翻页；VOL+/VOL- 调节 ES8388 音量
+- 界面文字使用英文标签（第 7 页保留中文示例文本用于验证字库）；顶部页码右对齐，两位数页码 (`15/15`) 不超出屏幕
 - 实验 9 PWM（TIM5 CH1/CH2 → PA0/PA1，1 kHz，正反转自动扫描/手动占空比，驱动板载电机）
 - 实验 17 DMA（USART1_TX 使用 DMA1_Channel4，存储器→外设，256B 缓冲发送测试并校验 TC）
 - 实验 22 红外发送（PB0 38 kHz NEC 载波，支持地址/键值/重复码；已实测自发自收 `POWER` 帧）

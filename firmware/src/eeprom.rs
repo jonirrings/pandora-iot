@@ -6,9 +6,12 @@
 //! 注意: memory.x 已将应用 Flash 缩小为 446KB，bootloader 同步限制最大 446KB，
 //! 避免串口 IAP 擦写该 EEPROM 保留页。
 
+use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_stm32::flash::{Blocking, Flash};
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::blocking_mutex::Mutex;
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
 pub const EEPROM_BASE: u32 = 0x0807_F800;
@@ -17,6 +20,33 @@ pub const PAGE_SIZE: u32 = 2048;
 pub const DATA_MAX: usize = 96;
 pub static EEPROM_VALID: AtomicBool = AtomicBool::new(false);
 pub static EEPROM_LEN: AtomicU32 = AtomicU32::new(0);
+
+struct Cache {
+    len: usize,
+    data: [u8; DATA_MAX],
+}
+static CACHE: Mutex<CriticalSectionRawMutex, RefCell<Cache>> = Mutex::new(RefCell::new(Cache {
+    len: 0,
+    data: [0u8; DATA_MAX],
+}));
+
+fn cache_set(data: &[u8]) {
+    CACHE.lock(|cell| {
+        let mut c = cell.borrow_mut();
+        let n = data.len().min(DATA_MAX);
+        c.len = n;
+        c.data = [0u8; DATA_MAX];
+        c.data[..n].copy_from_slice(&data[..n]);
+    });
+}
+
+fn cache_clear() {
+    CACHE.lock(|cell| {
+        let mut c = cell.borrow_mut();
+        c.len = 0;
+        c.data = [0u8; DATA_MAX];
+    });
+}
 const HEADER_LEN: usize = 16;
 const RECORD_LEN: usize = HEADER_LEN + DATA_MAX; // 144 字节，8 字节对齐
 const MAGIC: &[u8; 4] = b"PEE1";
@@ -48,22 +78,27 @@ pub fn read(flash: &mut Flash<'static, Blocking>) -> Option<(usize, [u8; DATA_MA
         .ok()?;
     if &buf[0..4] != MAGIC {
         EEPROM_VALID.store(false, Ordering::Relaxed);
+        cache_clear();
         return None;
     }
     let len = u32_le(&buf[8..12]) as usize;
     if len > DATA_MAX {
+        EEPROM_VALID.store(false, Ordering::Relaxed);
+        cache_clear();
         return None;
     }
     let stored_crc = u32_le(&buf[12..16]);
     let calc_crc = crc32(&buf[HEADER_LEN..HEADER_LEN + len]);
     if stored_crc != calc_crc {
         EEPROM_VALID.store(false, Ordering::Relaxed);
+        cache_clear();
         return None;
     }
     let mut data = [0u8; DATA_MAX];
     data[..len].copy_from_slice(&buf[HEADER_LEN..HEADER_LEN + len]);
     EEPROM_VALID.store(true, Ordering::Relaxed);
     EEPROM_LEN.store(len as u32, Ordering::Relaxed);
+    cache_set(&data[..len]);
     Some((len, data))
 }
 
@@ -97,6 +132,7 @@ pub fn write(flash: &mut Flash<'static, Blocking>, text: &[u8]) -> Result<usize,
     }
     EEPROM_VALID.store(true, Ordering::Relaxed);
     EEPROM_LEN.store(len as u32, Ordering::Relaxed);
+    cache_set(&text[..len]);
     Ok(len)
 }
 
@@ -109,6 +145,7 @@ pub fn clear(flash: &mut Flash<'static, Blocking>) -> bool {
     if ok {
         EEPROM_VALID.store(false, Ordering::Relaxed);
         EEPROM_LEN.store(0, Ordering::Relaxed);
+        cache_clear();
     }
     crate::wwdg_pet();
     ok
@@ -127,4 +164,21 @@ pub fn valid() -> bool {
 
 pub fn len() -> u32 {
     EEPROM_LEN.load(Ordering::Relaxed)
+}
+
+/// 返回缓存中的 EEPROM 文本 (供 UI 页面显示，无需再次读 Flash)
+pub fn cached_text() -> crate::state::LineBuf {
+    let len = EEPROM_LEN.load(Ordering::Relaxed) as usize;
+    let mut lb = crate::state::LineBuf::new();
+    if !EEPROM_VALID.load(Ordering::Relaxed) || len == 0 {
+        return lb;
+    }
+    CACHE.lock(|cell| {
+        let c = cell.borrow();
+        let n = c.len.min(len).min(DATA_MAX);
+        if let Ok(s) = core::str::from_utf8(&c.data[..n]) {
+            let _ = core::fmt::write(&mut lb, format_args!("{}", s));
+        }
+    });
+    lb
 }

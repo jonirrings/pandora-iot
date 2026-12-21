@@ -77,6 +77,8 @@ pub(crate) enum ConsoleCmd<'a> {
     Ping,
     ImuTelem(bool),
     ImuScaled(bool),
+    WifiJoin,
+    WifiStatus,
     PwmOn,
     PwmOff,
     PwmCh1(u16),
@@ -218,6 +220,12 @@ pub(crate) fn parse_console_cmd<'a>(line: &'a str) -> ConsoleCmd<'a> {
         ConsoleCmd::Rmdir(arg)
     } else if cmd.eq_ignore_ascii_case("df") || cmd.eq_ignore_ascii_case("free") {
         ConsoleCmd::Df
+    } else if cmd.eq_ignore_ascii_case("wifi") {
+        if arg.eq_ignore_ascii_case("join") || arg.eq_ignore_ascii_case("connect") {
+            ConsoleCmd::WifiJoin
+        } else {
+            ConsoleCmd::WifiStatus
+        }
     } else if cmd.eq_ignore_ascii_case("pwm") {
         if arg.is_empty() || arg.eq_ignore_ascii_case("status") {
             ConsoleCmd::PwmStatus
@@ -453,11 +461,12 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
     match cmd {
         ConsoleCmd::Help => {
             console_reply(ctx.uart, from_usb, "USMART commands:");
-            console_reply(ctx.uart, from_usb, " help | status | page <1-10|next|prev>");
+            console_reply(ctx.uart, from_usb, " help | status | page <1-15|next|prev>");
             console_reply(ctx.uart, from_usb, " vol <0-33|+|-> | play [n] | pause | stop | next | lastrec");
             console_reply(ctx.uart, from_usb, " rec [start|stop] | led on|off|auto|red|green|blue");
             console_reply(ctx.uart, from_usb, " dac on|off|step | beep [ms] | ntp | ping");
             console_reply(ctx.uart, from_usb, " imu on|off|raw|scaled");
+            console_reply(ctx.uart, from_usb, " wifi [join|status]");
             console_reply(ctx.uart, from_usb, " pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status");
             console_reply(ctx.uart, from_usb, " dma [bytes<=256] | dsp | ir [clear] | irtx [key] [rep<=4]");
             console_reply(ctx.uart, from_usb, " ee [read|write <text>|clear]");
@@ -642,6 +651,42 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             IMU_SCALED.store(sc, core::sync::atomic::Ordering::Relaxed);
             *ctx.footer_changed = true;
             console_reply(ctx.uart, from_usb, if sc { "OK imu scaled" } else { "OK imu raw" });
+        }
+        ConsoleCmd::WifiJoin => {
+            let st = WIFI_STATE.load(core::sync::atomic::Ordering::Relaxed);
+            if st == WIFI_ST_JOINED || st == WIFI_ST_TCP {
+                console_reply(ctx.uart, from_usb, "OK wifi already joined");
+            } else if st == WIFI_ST_JOINING {
+                console_reply(ctx.uart, from_usb, "OK wifi joining...");
+            } else if st == WIFI_ST_READY {
+                WIFI_JOIN_REQ.store(true, core::sync::atomic::Ordering::Relaxed);
+                console_reply(ctx.uart, from_usb, "OK wifi join requested");
+            } else {
+                let mut lb = LineBuf::new();
+                let _ = core::fmt::write(
+                    &mut lb,
+                    format_args!("ERR wifi not ready state={} err={}", st as u32, WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed)),
+                );
+                console_reply(ctx.uart, from_usb, lb.as_str());
+            }
+        }
+        ConsoleCmd::WifiStatus => {
+            let st = WIFI_STATE.load(core::sync::atomic::Ordering::Relaxed);
+            let mut lb = LineBuf::new();
+            let state = match st {
+                WIFI_ST_NONE => "INIT",
+                WIFI_ST_INIT_FAIL => "FAIL",
+                WIFI_ST_READY => "READY",
+                WIFI_ST_JOINING => "JOINING",
+                WIFI_ST_JOINED => "JOINED",
+                WIFI_ST_TCP => "TCP",
+                _ => "?",
+            };
+            let _ = core::fmt::write(
+                &mut lb,
+                format_args!("wifi state={} err={} tx={}", state, WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed), NET_TX_COUNT.load(core::sync::atomic::Ordering::Relaxed)),
+            );
+            console_reply(ctx.uart, from_usb, lb.as_str());
         }
         ConsoleCmd::PwmOn => {
             pwm::start_sweep();

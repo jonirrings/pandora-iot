@@ -13,7 +13,7 @@ use crate::sd_card::SdCard;
 
 pub type SdMutex = Mutex<CriticalSectionRawMutex, SdCard>;
 
-pub const PAGE_COUNT: u8 = 10;
+pub const PAGE_COUNT: u8 = 15;
 pub const PAGE_IMU: u8 = 0;
 pub const PAGE_SYS: u8 = 1;
 pub const PAGE_NET: u8 = 2;
@@ -24,6 +24,11 @@ pub const PAGE_ZH: u8 = 6;
 pub const PAGE_IMG: u8 = 7;
 pub const PAGE_PLAY: u8 = 8;
 pub const PAGE_REC: u8 = 9;
+pub const PAGE_PWM: u8 = 10;
+pub const PAGE_DMA: u8 = 11;
+pub const PAGE_IRTX: u8 = 12;
+pub const PAGE_EEPROM: u8 = 13;
+pub const PAGE_DSP: u8 = 14;
 
 pub static ZH_STYLE: AtomicU8 = AtomicU8::new(0);
 pub static ZH_SAMPLE: AtomicU8 = AtomicU8::new(0);
@@ -78,6 +83,10 @@ pub static TIM4_SUBTICKS: AtomicU8 = AtomicU8::new(0);
 pub static BOOT_RESET_FLAGS: AtomicU32 = AtomicU32::new(0);
 pub static IR_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 pub static WKUP_COUNT: AtomicU32 = AtomicU32::new(0);
+/// IRTX 页面 WK_UP 测试键值索引
+pub static IR_TX_TEST_IDX: AtomicU8 = AtomicU8::new(0);
+/// EEPROM 页面 KEY1 测试文本序号
+pub static EE_TEST_SEQ: AtomicU8 = AtomicU8::new(0);
 
 // AP6181 WiFi 状态 (网络页显示)
 pub const WIFI_ST_NONE: u8 = 0;
@@ -97,6 +106,8 @@ pub static WIFI_MAC: [AtomicU8; 6] = [
     AtomicU8::new(0),
 ];
 pub static WIFI_MAC_VALID: AtomicBool = AtomicBool::new(false);
+/// NET 页/命令行请求执行 WiFi 扫描并连接 (避免启动阶段等待联网)
+pub static WIFI_JOIN_REQ: AtomicBool = AtomicBool::new(false);
 pub static NET_TX_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static NET_NTP_STATE: AtomicU8 = AtomicU8::new(0);
 pub static NET_NTP_SOURCE: AtomicU8 = AtomicU8::new(0);

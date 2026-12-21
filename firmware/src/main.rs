@@ -67,7 +67,7 @@ use ap3216c::Ap3216c;
 use config::NodeConfig;
 use i2c_bitbang::BitI2c;
 use icm20608::Icm20608;
-use lcd::{Lcd, COLOR_BLACK, COLOR_CYAN, COLOR_GREEN, COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH};
+use lcd::{Lcd, COLOR_BLACK, COLOR_GREEN, COLOR_RED, COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH};
 use power::standby_loop;
 use sd_card::SdCard;
 use state::*;
@@ -229,20 +229,9 @@ async fn main(sp: Spawner) {
     lcd.init().await;
     // lcd.init() 结束时会清成白屏; 立刻切黑并显示启动提示, 后续初始化/联网期间不再白屏
     lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
-    lcd.show_string(12, 110, "Initializing...", COLOR_CYAN, COLOR_BLACK);
+    boot_begin(&mut lcd);
+    boot_item(&mut lcd, 0, "LCD ST7789", "OK", COLOR_GREEN);
     defmt::info!("LCD init done");
-
-    // 实验9/17/22/24 外设初始化: TIM5 PWM (PA0/PA1), DMA1_CH1 测试, PB0 红外发射, 内部 Flash EEPROM
-    pwm::init(p.TIM5, p.PA0, p.PA1);
-    let mut dma_tester = dma_test::DmaTester::new();
-    let mut ir_tx_dev = ir_tx::IrTx::new(p.PB0);
-    let mut internal_flash: Flash<'static, FlashBlocking> = Flash::new_blocking(p.FLASH);
-    if let Some((len, data)) = eeprom::read(&mut internal_flash) {
-        let lb = eeprom::format_text(len, &data);
-        defmt::info!("EEPROM: len={} data={}", len as u32, lb.as_str());
-    } else {
-        defmt::info!("EEPROM: empty");
-    }
 
     // ICM20608 I2C bit-bang: PC0=SCL, PC1=SDA (AD0 板上接地 -> 0x68)
     // I2C bit-bang: PC0/PC1 共享给 ICM20608 + AP3216C, PD6=SCL2 + PC1 给 AHT10
@@ -251,16 +240,20 @@ async fn main(sp: Spawner) {
     let id = imu.who_am_i(&mut i2c);
     let imu_ok = imu.init(&mut i2c);
     defmt::info!("ICM20608 who_am_i = {=u8:#x}, init ok = {}", id.unwrap_or(0), imu_ok);
+    boot_item(&mut lcd, 1, "ICM20608", if imu_ok { "OK" } else { "ERR" }, if imu_ok { COLOR_GREEN } else { COLOR_RED });
 
     let mut aht = Aht10::new();
     let aht_ok = aht.init(&mut i2c);
     defmt::info!("AHT10 init ok={}", aht_ok);
+    boot_item(&mut lcd, 2, "AHT10", if aht_ok { "OK" } else { "ERR" }, if aht_ok { COLOR_GREEN } else { COLOR_YELLOW });
 
     let mut ap = Ap3216c::new();
     let ap_ok = ap.init(&mut i2c);
     defmt::info!("AP3216C init ok={}", ap_ok);
+    boot_item(&mut lcd, 3, "AP3216C", if ap_ok { "OK" } else { "ERR" }, if ap_ok { COLOR_GREEN } else { COLOR_YELLOW });
 
     // ES8388 音频供电 (PA15 高有效) + 初始化 (与 AP3216C/ICM20608 共用 PC0/PC1)
+    boot_item(&mut lcd, 4, "ES8388", "...", COLOR_YELLOW);
     let mut audio_pwr = Output::new(p.PA15, Level::Low, Speed::High);
     audio_pwr.set_low();
     Timer::after(Duration::from_millis(4)).await;
@@ -274,6 +267,7 @@ async fn main(sp: Spawner) {
     } else {
         defmt::warn!("ES8388 init failed (I2C no ack?)");
     }
+    boot_item(&mut lcd, 4, "ES8388", if es_ok { "OK" } else { "ERR" }, if es_ok { COLOR_GREEN } else { COLOR_RED });
 
     // 红外接收: PB1 = TIM3_CH4 (AF2) 输入捕获, NEC 38kHz 解码
     let mut ir_pin = embassy_stm32::gpio::Flex::new(p.PB1);
@@ -281,6 +275,7 @@ async fn main(sp: Spawner) {
     ir::init(embassy_stm32::timer::low_level::Timer::new(p.TIM3));
     core::mem::forget(ir_pin);
     defmt::info!("IR receiver init: PB1=TIM3_CH4 input capture");
+    boot_item(&mut lcd, 5, "IR RX", "OK", COLOR_GREEN);
 
     // ADC1 内部通道: VREFINT + 内部温度传感器
     let mut adc = Adc::new(p.ADC1);
@@ -310,8 +305,9 @@ async fn main(sp: Spawner) {
     unsafe { TIM4::enable() };
     core::mem::forget(tim4);
     defmt::info!("TIM4 1Hz interrupt started");
+    boot_item(&mut lcd, 6, "ADC/DAC/TIM", "OK", COLOR_GREEN);
 
-    // 串口遥测: USART1 TX (PA9), 115200 8N1 -> USB-TTL (CH340 /dev/ttyUSB0) 或经 USART1 跳帽接 ST-Link VCP
+    // 串口调试/USMART: USART1 TX (PA9), 115200 8N1 -> ST-Link VCP / USB-TTL
     let mut uart_cfg = UartConfig::default(); // baudrate = 115200
     uart_cfg.rx_pull = Pull::Up;
     let uart = match Uart::new_blocking(p.USART1, p.PA10, p.PA9, uart_cfg) {
@@ -325,12 +321,13 @@ async fn main(sp: Spawner) {
     };
     let (mut uart, _uart_rx) = uart.split();
     console::init();
-    console::init();
     defmt::info!("USART1 debug console ready at 115200 (RX=PA10 TX=PA9)");
+    boot_item(&mut lcd, 7, "USART1", "OK", COLOR_GREEN);
 
     defmt::info!("WiFi: onboard AP6181 (BCM43362) on SDMMC1, WICED driver");
 
     // W25Q128 QSPI Flash: PE10=CLK, PE11=CS, PE12-15=IO0-3
+    boot_item(&mut lcd, 8, "W25Q128", "...", COLOR_YELLOW);
     let qspi = w25q128::init_qspi(
         p.QUADSPI, p.PE12, p.PE13, p.PE14, p.PE15, p.PE10, p.PE11,
     );
@@ -368,6 +365,14 @@ async fn main(sp: Spawner) {
         flash.read(0x180000, &mut hdr);
         defmt::info!("wifi_image @0x180000: {=[u8]:#x}", &hdr[..]);
     }
+    {
+        let mut fb = LineBuf::new();
+        let _ = core::fmt::write(
+            &mut fb,
+            format_args!("{:02X}{:02X}{:02X} {}", fid[0], fid[1], fid[2], if flash_rw_ok { "OK" } else { "RW!" }),
+        );
+        boot_item(&mut lcd, 8, "W25Q128", fb.as_str(), if flash_ok && flash_rw_ok { COLOR_GREEN } else { COLOR_YELLOW });
+    }
 
     // TF/SD 卡 (SPI1: PA5=SCK, PA6=MISO, PA7=MOSI; PC3=CS)
     let mut info = SysInfo {
@@ -388,6 +393,7 @@ async fn main(sp: Spawner) {
     let sd_spi = Spi::new_blocking(p.SPI1, p.PA5, p.PA7, p.PA6, sd_spi_cfg);
     let sd_cs = Output::new(p.PC3, Level::High, Speed::High);
     let mut sd = SdCard::new(sd_spi, sd_cs);
+    boot_item(&mut lcd, 9, "TF Card", "...", COLOR_YELLOW);
     let sd_ok = sd.init();
     defmt::info!(
         "SD init ok={}, type={=u8:#x}, sectors={} ({} MB)",
@@ -401,21 +407,47 @@ async fn main(sp: Spawner) {
     } else {
         defmt::info!("TF: no card detected at boot");
     }
+    if info.sd_ok {
+        let mut tb = LineBuf::new();
+        let mb = (info.sd_sectors as u64 * 512) / (1024 * 1024);
+        let _ = core::fmt::write(&mut tb, format_args!("OK {}MB", mb));
+        boot_item(&mut lcd, 9, "TF Card", tb.as_str(), COLOR_GREEN);
+    } else {
+        boot_item(&mut lcd, 9, "TF Card", "NO CARD", COLOR_YELLOW);
+    }
     // TF 卡由主循环热插拔检测和 USB MSC 任务共享
     let sd_mutex: &'static SdMutex = SD_CARD_CELL.init(Mutex::new(sd));
 
     // 应用 pandora.cfg 中的时区设置 (默认 UTC+8)
     TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
 
-    // 在耗时的 WiFi 初始化/连接之前先绘制主界面, 避免长时间停留在白屏
-    let mut page: u8 = PAGE_IMU;
-    lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
-    draw_header(&mut lcd, page, &rtc_time);
-    draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
-    draw_footer(&mut lcd, page);
-    defmt::info!("UI initial frame drawn");
+    // 实验扩展模块初始化: PWM / DMA / IR TX / 内部 Flash EEPROM / DSP
+    boot_item(&mut lcd, 10, "Exp Modules", "...", COLOR_YELLOW);
+    pwm::init(p.TIM5, p.PA0, p.PA1);
+    let mut dma_tester = dma_test::DmaTester::new();
+    let mut ir_tx_dev = ir_tx::IrTx::new(p.PB0);
+    let mut internal_flash: Flash<'static, FlashBlocking> = Flash::new_blocking(p.FLASH);
+    if let Some((len, data)) = eeprom::read(&mut internal_flash) {
+        let lb = eeprom::format_text(len, &data);
+        defmt::info!("EEPROM: len={} data={}", len as u32, lb.as_str());
+    } else {
+        defmt::info!("EEPROM: empty");
+    }
+    let dsp0 = dsp::run_preset(0);
+    defmt::info!(
+        "DSP: fft={}us peak={}/{}Hz/{} fir_ok={}",
+        dsp0.fft_us,
+        dsp0.peaks[0].bin,
+        dsp0.peaks[0].freq_hz,
+        dsp0.peaks[0].mag,
+        dsp0.fir_ok
+    );
+    boot_item(&mut lcd, 10, "Exp Modules", "OK", COLOR_GREEN);
 
-    // AP6181 WiFi: PD1=WL_REG_ON 上电 (低->高), 然后 SDIO 枚举 + WICED 初始化
+    // AP6181 WiFi 硬件初始化 (PD1 上电 + SDIO + WICED 固件加载)；
+    // 只做本地初始化，扫描/连接改为主界面 NET 页 KEY1 或 `wifi join` 触发，
+    // 因此网络未连接时也能立即进入主界面。
+    boot_item(&mut lcd, 11, "WiFi AP6181", "...", COLOR_YELLOW);
     let mut wifi_reg_on = Output::new(p.PD1, Level::Low, Speed::Low);
     Timer::after(Duration::from_millis(1000)).await;
     wifi_reg_on.set_high();
@@ -434,21 +466,29 @@ async fn main(sp: Spawner) {
         p.PC11,
         SdmmcConfig::default(),
     ));
-    match wiced::init_sdio(sdmmc).await {
-        Ok((cccr, fbr)) => defmt::info!(
-            "AP6181 SDIO ready: CCCR={=u8:#x} FBR1={=u8:#x}",
-            cccr,
-            fbr
-        ),
-        Err(e) => defmt::error!("AP6181 SDIO init failed: {:?}", e),
+    let sdio_ok = match wiced::init_sdio(sdmmc).await {
+        Ok((cccr, fbr)) => {
+            defmt::info!(
+                "AP6181 SDIO ready: CCCR={=u8:#x} FBR1={=u8:#x}",
+                cccr,
+                fbr
+            );
+            true
+        }
+        Err(e) => {
+            defmt::error!("AP6181 SDIO init failed: {:?}", e);
+            false
+        }
+    };
+    let mut wr = -1;
+    if sdio_ok {
+        defmt::info!("AP6181: wifi_init (firmware download + bus init)...");
+        wr = wiced::wifi_init();
+        defmt::info!("AP6181: wifi_init -> {}", wr);
     }
-
-    defmt::info!("AP6181: wifi_init (firmware download + bus init)...");
     let mut net_stack: Option<&'static mut net::NetStack> = None;
     let mut wifi_mac = [0u8; 6];
     let mut have_wifi_mac = false;
-    let wr = wiced::wifi_init();
-    defmt::info!("AP6181: wifi_init -> {}", wr);
     if wr == 0 {
         WIFI_STATE.store(WIFI_ST_READY, Ordering::Relaxed);
         if let Some(mac) = wiced::sta_get_mac() {
@@ -463,83 +503,23 @@ async fn main(sp: Spawner) {
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
             );
         }
-        if node_cfg.valid() {
-            let mut joined = false;
-            for attempt in 0..4u32 {
-                WIFI_STATE.store(WIFI_ST_JOINING, Ordering::Relaxed);
-                let t0 = net::now_ms();
-                let sr = wiced::scan_start();
-                defmt::info!(
-                    "AP6181: join attempt {}/4 scan_start -> {}",
-                    attempt + 1,
-                    sr
-                );
-                let mut found = false;
-                if sr == 0 && wiced::scan_wait(4000) {
-                    let cnt = wiced::scan_count();
-                    if let Some(ap) = wiced::scan_find(node_cfg.ssid_str()) {
-                        found = true;
-                        defmt::info!(
-                            "AP6181: AP ch={} sec={=i32:#x} rssi={} bssid={=[u8]:#x} ({} results)",
-                            ap.channel,
-                            ap.security,
-                            ap.rssi,
-                            &ap.bssid[..],
-                            cnt as u32
-                        );
-                        let jr = wiced::sta_join_at(
-                            node_cfg.ssid_str(),
-                            node_cfg.pass_str(),
-                            ap.security,
-                            ap.bssid,
-                            ap.channel,
-                        );
-                        let (ev, evcnt) = wiced::last_event();
-                        defmt::info!(
-                            "AP6181: join -> {} event={} evcnt={} elapsed={}ms",
-                            jr,
-                            ev,
-                            evcnt,
-                            net::now_ms().wrapping_sub(t0)
-                        );
-                        if jr == 0 {
-                            joined = true;
-                            break;
-                        }
-                    }
-                }
-                if !found {
-                    defmt::warn!(
-                        "AP6181: attempt {} failed (scan done or AP not found)",
-                        attempt + 1
-                    );
-                }
-                Timer::after(Duration::from_millis(600)).await;
-            }
-            if joined {
-                WIFI_STATE.store(WIFI_ST_JOINED, Ordering::Relaxed);
-                if have_wifi_mac {
-                    let seed = rng_seed;
-                    net_stack = Some(net::NetStack::new(
-                        wifi_mac,
-                        node_cfg.server_host_str(),
-                        node_cfg.server_port,
-                        node_cfg.dns_server_str(),
-                        seed,
-                        node_cfg.hostname_str(),
-                        node_cfg.ntp_server_str(),
-                    ));
-                    defmt::info!("NET stack started (DHCP + TCP client)");
-                }
-            } else {
-                WIFI_STATE.store(WIFI_ST_INIT_FAIL, Ordering::Relaxed);
-                WIFI_LAST_ERR.store(-2, Ordering::Relaxed);
-            }
-        }
+        boot_item(&mut lcd, 11, "WiFi AP6181", "OK", COLOR_GREEN);
     } else {
         WIFI_STATE.store(WIFI_ST_INIT_FAIL, Ordering::Relaxed);
         WIFI_LAST_ERR.store(wr, Ordering::Relaxed);
+        let mut fb = LineBuf::new();
+        let _ = core::fmt::write(&mut fb, format_args!("FAIL {}", wr));
+        boot_item(&mut lcd, 11, "WiFi AP6181", fb.as_str(), COLOR_YELLOW);
     }
+    let wifi_hw_ok = wr == 0 && have_wifi_mac;
+
+    // 硬件初始化完成: 绘制主界面并立即进入主循环 (不等待网络连接)
+    let mut page: u8 = PAGE_IMU;
+    lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
+    draw_header(&mut lcd, page, &rtc_time);
+    draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+    draw_footer(&mut lcd, page);
+    defmt::info!("UI initial frame drawn");
 
     // USB OTG FS 复合设备: TF 卡 MSC + CDC ACM 命令行
     usb_app::start(p.USB_OTG_FS, p.PA12, p.PA11, sd_mutex);
@@ -607,6 +587,92 @@ async fn main(sp: Spawner) {
         iwdg.pet();
         // 实验9 PWM 自动扫描推进 (内部仅在启用扫描时写 CCR)
         pwm::tick();
+        // 按需连接 WiFi (NET 页 KEY1 或 `wifi join` 命令触发)，启动阶段不再阻塞等待联网
+        if WIFI_JOIN_REQ.swap(false, Ordering::Relaxed) {
+            if wifi_hw_ok && node_cfg.valid() {
+                WIFI_STATE.store(WIFI_ST_JOINING, Ordering::Relaxed);
+                let mut joined = false;
+                defmt::info!("AP6181: WiFi join requested");
+                for attempt in 0..2u32 {
+                    let t0 = net::now_ms();
+                    let sr = wiced::scan_start();
+                    defmt::info!(
+                        "AP6181: join attempt {}/2 scan_start -> {}",
+                        attempt + 1,
+                        sr
+                    );
+                    let mut found = false;
+                    if sr == 0 && wiced::scan_wait(4000) {
+                        let cnt = wiced::scan_count();
+                        if let Some(ap) = wiced::scan_find(node_cfg.ssid_str()) {
+                            found = true;
+                            defmt::info!(
+                                "AP6181: AP ch={} sec={=i32:#x} rssi={} bssid={=[u8]:#x} ({} results)",
+                                ap.channel,
+                                ap.security,
+                                ap.rssi,
+                                &ap.bssid[..],
+                                cnt as u32
+                            );
+                            let jr = wiced::sta_join_at(
+                                node_cfg.ssid_str(),
+                                node_cfg.pass_str(),
+                                ap.security,
+                                ap.bssid,
+                                ap.channel,
+                            );
+                            let (ev, evcnt) = wiced::last_event();
+                            defmt::info!(
+                                "AP6181: join -> {} event={} evcnt={} elapsed={}ms",
+                                jr,
+                                ev,
+                                evcnt,
+                                net::now_ms().wrapping_sub(t0)
+                            );
+                            if jr == 0 {
+                                joined = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        defmt::warn!(
+                            "AP6181: attempt {} failed (scan done or AP not found)",
+                            attempt + 1
+                        );
+                    }
+                    Timer::after(Duration::from_millis(300)).await;
+                }
+                if joined {
+                    WIFI_STATE.store(WIFI_ST_JOINED, Ordering::Relaxed);
+                    WIFI_LAST_ERR.store(0, Ordering::Relaxed);
+                    if net_stack.is_none() && have_wifi_mac && node_cfg.valid() {
+                        let seed = rng_seed;
+                        net_stack = Some(net::NetStack::new(
+                            wifi_mac,
+                            node_cfg.server_host_str(),
+                            node_cfg.server_port,
+                            node_cfg.dns_server_str(),
+                            seed,
+                            node_cfg.hostname_str(),
+                            node_cfg.ntp_server_str(),
+                        ));
+                    }
+                    defmt::info!("AP6181: WiFi joined (NET stack active)");
+                } else {
+                    WIFI_STATE.store(WIFI_ST_READY, Ordering::Relaxed);
+                    WIFI_LAST_ERR.store(-2, Ordering::Relaxed);
+                    defmt::warn!("AP6181: WiFi join failed (press NET KEY1 to retry)");
+                }
+                if page == PAGE_NET {
+                    draw_footer(&mut lcd, page);
+                    update_net_dynamic(&mut lcd, &node_cfg);
+                }
+                last_activity = Instant::now();
+            } else {
+                defmt::warn!("AP6181: WiFi join ignored (hardware/config not ready)");
+            }
+        }
 
         // USB MSC 连接状态变化通过 TCP 遥测上报 (UART1 仅保留调试命令行)
         let usb_now = usb_msc::USB_ACTIVE.load(Ordering::Relaxed);
@@ -749,11 +815,21 @@ async fn main(sp: Spawner) {
                     defmt::info!("KEY1: RGB LED -> {}", if now { "ON" } else { "OFF" });
                 }
                 PAGE_NET => {
-                    if let Some(net) = net_stack.as_deref_mut() {
-                        net.request_ntp_sync();
-                        defmt::info!("KEY1: NTP sync requested");
+                    let st = WIFI_STATE.load(Ordering::Relaxed);
+                    if st == WIFI_ST_JOINED || st == WIFI_ST_TCP {
+                        if let Some(net) = net_stack.as_deref_mut() {
+                            net.request_ntp_sync();
+                            defmt::info!("KEY1: NTP sync requested");
+                        } else {
+                            defmt::warn!("KEY1: NTP sync ignored (network not ready)");
+                        }
+                    } else if st == WIFI_ST_READY {
+                        WIFI_JOIN_REQ.store(true, Ordering::Relaxed);
+                        defmt::info!("KEY1: WiFi join requested");
+                    } else if st == WIFI_ST_JOINING {
+                        defmt::info!("KEY1: WiFi already joining");
                     } else {
-                        defmt::warn!("KEY1: NTP sync ignored (network not ready)");
+                        defmt::warn!("KEY1: WiFi join ignored (state={})", st as u32);
                     }
                 }
                 PAGE_DIAG => {
@@ -829,6 +905,42 @@ async fn main(sp: Spawner) {
                     } else {
                         defmt::warn!("KEY1: record ignored (TF not ready)");
                     }
+                }
+                PAGE_PWM => {
+                    if pwm::sweeping() {
+                        pwm::off();
+                        defmt::info!("KEY1: PWM sweep OFF");
+                    } else {
+                        pwm::start_sweep();
+                        defmt::info!("KEY1: PWM sweep ON");
+                    }
+                    update_pwm_dynamic(&mut lcd);
+                }
+                PAGE_DMA => {
+                    let (ok, us) = dma_tester.run(64);
+                    defmt::info!("KEY1: DMA 64B ok={} us={}", ok, us);
+                    update_dma_dynamic(&mut lcd);
+                }
+                PAGE_IRTX => {
+                    ir_tx_dev.send_nec(0, 162, 0);
+                    defmt::info!("KEY1: IR TX POWER key=162");
+                    update_irtx_dynamic(&mut lcd);
+                }
+                PAGE_EEPROM => {
+                    let seq = EE_TEST_SEQ.load(Ordering::Relaxed).wrapping_add(1);
+                    EE_TEST_SEQ.store(seq, Ordering::Relaxed);
+                    let mut sb = LineBuf::new();
+                    let _ = core::fmt::write(&mut sb, format_args!("PANDORA EEPROM {:02}", seq % 100));
+                    match eeprom::write(&mut internal_flash, sb.as_bytes()) {
+                        Ok(len) => defmt::info!("KEY1: EEPROM write len={} text={}", len as u32, sb.as_str()),
+                        Err(()) => defmt::warn!("KEY1: EEPROM write failed"),
+                    }
+                    update_eeprom_dynamic(&mut lcd);
+                }
+                PAGE_DSP => {
+                    let r = dsp::run_preset(dsp::preset());
+                    defmt::info!("KEY1: DSP run fft={}us peak_bin={}", r.fft_us, r.peaks[0].bin as u32);
+                    update_dsp_dynamic(&mut lcd);
                 }
                 _ => {}
             }
@@ -947,6 +1059,39 @@ async fn main(sp: Spawner) {
                         defmt::warn!("WK_UP: play last ignored (TF not ready)");
                     }
                 }
+                PAGE_PWM => {
+                    let cur = if pwm::sweeping() { 0 } else { pwm::ch1() };
+                    let next = if cur >= 1000 { 0 } else { cur + 100 };
+                    pwm::set_ch1(next);
+                    defmt::info!("WK_UP: PWM manual ch1={}", next as u32);
+                    update_pwm_dynamic(&mut lcd);
+                }
+                PAGE_DMA => {
+                    let (ok, us) = dma_tester.run(128);
+                    defmt::info!("WK_UP: DMA 128B ok={} us={}", ok, us);
+                    update_dma_dynamic(&mut lcd);
+                }
+                PAGE_IRTX => {
+                    const KEYS: [u8; 6] = [162, 144, 224, 2, 168, 98];
+                    let idx = (IR_TX_TEST_IDX.load(Ordering::Relaxed) as usize + 1) % KEYS.len();
+                    IR_TX_TEST_IDX.store(idx as u8, Ordering::Relaxed);
+                    ir_tx_dev.send_nec(0, KEYS[idx], 0);
+                    defmt::info!("WK_UP: IR TX key={}", KEYS[idx] as u32);
+                    update_irtx_dynamic(&mut lcd);
+                }
+                PAGE_EEPROM => {
+                    match eeprom::read(&mut internal_flash) {
+                        Some((len, _)) => defmt::info!("WK_UP: EEPROM read len={}", len as u32),
+                        None => defmt::warn!("WK_UP: EEPROM empty"),
+                    }
+                    update_eeprom_dynamic(&mut lcd);
+                }
+                PAGE_DSP => {
+                    let next = (dsp::preset() + 1) % 3;
+                    let r = dsp::run_preset(next);
+                    defmt::info!("WK_UP: DSP preset={} peak_bin={}", next as u32, r.peaks[0].bin as u32);
+                    update_dsp_dynamic(&mut lcd);
+                }
                 _ => {}
             }
         }
@@ -1050,6 +1195,9 @@ async fn main(sp: Spawner) {
         if page_changed {
             if (page_before == PAGE_PLAY || page_before == PAGE_REC) && page != page_before {
                 let _ = audio::send(audio::AudioCmd::Stop);
+            }
+            if page_before == PAGE_PWM && page != PAGE_PWM {
+                pwm::off();
             }
             defmt::info!("page -> {}/{}", page + 1, PAGE_COUNT);
             show_header_page(&mut lcd, page);
@@ -1393,6 +1541,16 @@ async fn main(sp: Spawner) {
                 draw_play_dynamic(&mut lcd);
             } else if page == PAGE_REC {
                 draw_rec_dynamic(&mut lcd);
+            } else if page == PAGE_PWM {
+                update_pwm_dynamic(&mut lcd);
+            } else if page == PAGE_DMA {
+                update_dma_dynamic(&mut lcd);
+            } else if page == PAGE_IRTX {
+                update_irtx_dynamic(&mut lcd);
+            } else if page == PAGE_EEPROM {
+                update_eeprom_dynamic(&mut lcd);
+            } else if page == PAGE_DSP {
+                update_dsp_dynamic(&mut lcd);
             }
         }
 
