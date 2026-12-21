@@ -58,19 +58,30 @@ struct RxQueue {
 }
 
 static ROUTER_MAC: [core::sync::atomic::AtomicU8; 6] = [
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
 ];
 static ROUTER_LL: [core::sync::atomic::AtomicU8; 16] = [
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
-    core::sync::atomic::AtomicU8::new(0), core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
 ];
 static ROUTER_VALID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -155,11 +166,17 @@ impl Device for WicedDevice {
     where
         Self: 'a;
 
-    fn receive(&mut self, _timestamp: SmolInstant) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
+    fn receive(
+        &mut self,
+        _timestamp: SmolInstant,
+    ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
         let n = rx_pop(&mut self.rx_buf)?;
         if n >= 54 && self.rx_buf[12] == 0x86 && self.rx_buf[13] == 0xdd && self.rx_buf[20] == 58 {
             let icmp_type = self.rx_buf[54];
-            if (icmp_type == 134 || icmp_type == 135) && self.rx_buf[22] == 0xfe && self.rx_buf[23] == 0x80 {
+            if (icmp_type == 134 || icmp_type == 135)
+                && self.rx_buf[22] == 0xfe
+                && self.rx_buf[23] == 0x80
+            {
                 for i in 0..6 {
                     ROUTER_MAC[i].store(self.rx_buf[6 + i], core::sync::atomic::Ordering::Relaxed);
                 }
@@ -609,15 +626,18 @@ impl NetStack {
         let mut config = IfaceConfig::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = seed;
         config.slaac = true;
-        let mut iface = Interface::new(config, &mut device, SmolInstant::from_millis(now_ms() as i64));
+        let mut iface = Interface::new(
+            config,
+            &mut device,
+            SmolInstant::from_millis(now_ms() as i64),
+        );
         iface.set_any_ip(true);
 
         // 为 SLAAC 准备链路本地地址 (EUI-64, 基于 MAC)
         let ll_prefix = Ipv6Cidr::new(Ipv6Address::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 64);
-        if let Some(ll) = Ipv6Cidr::from_link_prefix(
-            &ll_prefix,
-            HardwareAddress::Ethernet(EthernetAddress(mac)),
-        ) {
+        if let Some(ll) =
+            Ipv6Cidr::from_link_prefix(&ll_prefix, HardwareAddress::Ethernet(EthernetAddress(mac)))
+        {
             iface.update_ip_addrs(|addrs| {
                 let _ = addrs.push(IpCidr::Ipv6(ll));
             });
@@ -661,7 +681,10 @@ impl NetStack {
             } else {
                 defmt::info!(
                     "NET target literal IPv4: {}.{}.{}.{}",
-                    oct[0], oct[1], oct[2], oct[3]
+                    oct[0],
+                    oct[1],
+                    oct[2],
+                    oct[3]
                 );
             }
         } else {
@@ -674,7 +697,10 @@ impl NetStack {
             } else {
                 defmt::info!(
                     "NET manual DNS IPv4: {}.{}.{}.{}",
-                    oct[0], oct[1], oct[2], oct[3]
+                    oct[0],
+                    oct[1],
+                    oct[2],
+                    oct[3]
                 );
             }
         }
@@ -771,7 +797,14 @@ impl NetStack {
         self.prefix_len = prefix;
         self.dhcp_dns = dns.map(|d| IpAddress::Ipv4(Ipv4Address::from_octets(d)));
         self.last_connect_ms = 0;
-        defmt::info!("NET DHCP OK: ip={}.{}.{}.{}/{}", ip[0], ip[1], ip[2], ip[3], prefix);
+        defmt::info!(
+            "NET DHCP OK: ip={}.{}.{}.{}/{}",
+            ip[0],
+            ip[1],
+            ip[2],
+            ip[3],
+            prefix
+        );
         if let Some(gw) = router {
             defmt::info!("NET DHCP gateway: {}.{}.{}.{}", gw[0], gw[1], gw[2], gw[3]);
         } else {
@@ -788,7 +821,10 @@ impl NetStack {
                 let o = n.octets();
                 defmt::info!(
                     "NET DHCP NTP server: {}.{}.{}.{} (option 42)",
-                    o[0], o[1], o[2], o[3]
+                    o[0],
+                    o[1],
+                    o[2],
+                    o[3]
                 );
             }
         } else if self.ntp_dhcp.is_none() {
@@ -831,7 +867,11 @@ impl NetStack {
             self.active_dns = want;
             if let Some(srv) = want {
                 let res = {
-                    let Self { sockets, dns_handle, .. } = self;
+                    let Self {
+                        sockets,
+                        dns_handle,
+                        ..
+                    } = self;
                     let sock = sockets.get_mut::<dns::Socket>(*dns_handle);
                     sock.update_servers(&[srv]);
                     true
@@ -843,7 +883,10 @@ impl NetStack {
                 } else {
                     defmt::info!(
                         "NET DNS server IPv4: {}.{}.{}.{}",
-                        oct[0], oct[1], oct[2], oct[3]
+                        oct[0],
+                        oct[1],
+                        oct[2],
+                        oct[3]
                     );
                 }
             }
@@ -1017,7 +1060,10 @@ impl NetStack {
                             } else {
                                 defmt::info!(
                                     "NET NTP DNS resolved -> IPv4 {}.{}.{}.{}",
-                                    oct[0], oct[1], oct[2], oct[3]
+                                    oct[0],
+                                    oct[1],
+                                    oct[2],
+                                    oct[3]
                                 );
                             }
                         } else {
@@ -1031,7 +1077,10 @@ impl NetStack {
                         } else {
                             defmt::info!(
                                 "NET DNS resolved -> IPv4 {}.{}.{}.{}",
-                                oct[0], oct[1], oct[2], oct[3]
+                                oct[0],
+                                oct[1],
+                                oct[2],
+                                oct[3]
                             );
                         }
                     } else if self.dns_inflight_v6 {
@@ -1107,7 +1156,11 @@ impl NetStack {
                 } else {
                     defmt::info!("NET NTP active: none");
                 }
-                self.ntp_state = if desired.is_some() { NTP_ST_WAIT } else { NTP_ST_NONE };
+                self.ntp_state = if desired.is_some() {
+                    NTP_ST_WAIT
+                } else {
+                    NTP_ST_NONE
+                };
             }
         }
         let waiting_host = if self.ntp_manual {
@@ -1121,7 +1174,8 @@ impl NetStack {
             if self.ntp_state != NTP_ST_NONE {
                 self.ntp_state = NTP_ST_NONE;
             }
-        } else if !self.ntp_inflight && self.ntp_state != NTP_ST_OK && self.ntp_state != NTP_ST_FAIL {
+        } else if !self.ntp_inflight && self.ntp_state != NTP_ST_OK && self.ntp_state != NTP_ST_FAIL
+        {
             self.ntp_state = NTP_ST_WAIT;
         }
     }
@@ -1195,7 +1249,10 @@ impl NetStack {
                     } else {
                         defmt::info!(
                             "NET NTP query -> {}.{}.{}.{}:123",
-                            oct[0], oct[1], oct[2], oct[3]
+                            oct[0],
+                            oct[1],
+                            oct[2],
+                            oct[3]
                         );
                     }
                 }
@@ -1273,8 +1330,7 @@ impl NetStack {
                                         for chunk in opt.data.chunks_exact(4) {
                                             let o = [chunk[0], chunk[1], chunk[2], chunk[3]];
                                             if o != [0, 0, 0, 0] && o != [255, 255, 255, 255] {
-                                                ntp_dhcp =
-                                                    Some(Ipv4Address::from_octets(o));
+                                                ntp_dhcp = Some(Ipv4Address::from_octets(o));
                                                 break;
                                             }
                                         }

@@ -22,11 +22,11 @@ use core::ffi::{c_char, c_int, c_void};
 use core::future::Future;
 use core::pin::pin;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU8, AtomicU32, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use aligned::{Aligned, A4};
-use alloc::alloc::{alloc, dealloc, Layout};
+use aligned::{A4, Aligned};
+use alloc::alloc::{Layout, alloc, dealloc};
 use embassy_stm32::sdmmc::sdio::SerialDataInterface;
 use embassy_stm32::sdmmc::{Error as SdmmcError, Sdmmc};
 use embassy_stm32::time::Hertz;
@@ -48,10 +48,7 @@ static mut HEAP_MEM: [u8; HEAP_SIZE] = [0; HEAP_SIZE];
 
 pub fn init_heap() {
     unsafe {
-        HEAP_ALLOCATOR.init(
-            core::ptr::addr_of_mut!(HEAP_MEM) as usize,
-            HEAP_SIZE,
-        );
+        HEAP_ALLOCATOR.init(core::ptr::addr_of_mut!(HEAP_MEM) as usize, HEAP_SIZE);
     }
 }
 
@@ -120,16 +117,7 @@ pub fn debug_read_backplane(addr: u32, buf: &mut [u8]) -> c_int {
 }
 
 pub fn debug_write_backplane(addr: u32, buf: &[u8]) -> c_int {
-    unsafe {
-        host_platform_sdio_transfer(
-            1,
-            1,
-            addr,
-            buf.len() as u32,
-            buf.as_ptr() as *mut u8,
-            0,
-        )
-    }
+    unsafe { host_platform_sdio_transfer(1, 1, addr, buf.len() as u32, buf.as_ptr() as *mut u8, 0) }
 }
 
 // ---------------------------------------------------------------------------
@@ -179,7 +167,11 @@ static SDIO_IFACE: Global<Option<SerialDataInterface<'static, 'static>>> =
     Global(UnsafeCell::new(None));
 
 fn sdio_iface() -> &'static mut SerialDataInterface<'static, 'static> {
-    unsafe { (*SDIO_IFACE.0.get()).as_mut().expect("SDIO not initialized") }
+    unsafe {
+        (*SDIO_IFACE.0.get())
+            .as_mut()
+            .expect("SDIO not initialized")
+    }
 }
 
 /// 在同步上下文里忙轮询一个 future (SDIO 操作只依赖寄存器/中断标志)
@@ -308,11 +300,7 @@ fn cmd53_write_sync(arg: u32, data: &[u8]) -> Result<(), ()> {
         let mut done = false;
         for _ in 0..100_000_000 {
             let status = regs.star().read();
-            if status.txunderr()
-                || status.dtimeout()
-                || status.dcrcfail()
-                || status.stbiterr()
-            {
+            if status.txunderr() || status.dtimeout() || status.dcrcfail() || status.stbiterr() {
                 break;
             }
             if sent < words {
@@ -390,11 +378,7 @@ fn cmd53_read_sync(arg: u32, data: &mut [u8]) -> Result<(), ()> {
         let mut done = false;
         for _ in 0..100_000_000 {
             let status = regs.star().read();
-            if status.rxoverr()
-                || status.dtimeout()
-                || status.dcrcfail()
-                || status.stbiterr()
-            {
+            if status.rxoverr() || status.dtimeout() || status.dcrcfail() || status.stbiterr() {
                 break;
             }
             if status.rxdavl() && got < words {
@@ -404,10 +388,7 @@ fn cmd53_read_sync(arg: u32, data: &mut [u8]) -> Result<(), ()> {
                 let m = (n - off).min(4);
                 data[off..off + m].copy_from_slice(&bytes[..m]);
                 got += 1;
-            } else if got >= words
-                && (status.dataend() || status.dbckend())
-                && !status.rxact()
-            {
+            } else if got >= words && (status.dataend() || status.dbckend()) && !status.rxact() {
                 done = true;
                 break;
             }
@@ -513,52 +494,53 @@ pub async fn init_sdio(sdmmc: &'static mut Sdmmc<'static>) -> Result<(u8, u8), S
 }
 
 fn build_fake_sdio() {
-    let funcs: &'static mut [RtSdioFunction; 8] = alloc::boxed::Box::leak(alloc::boxed::Box::new([
-        RtSdioFunction {
-            card: ptr::null_mut(),
-            irq_handler: ptr::null_mut(),
-            num: 0,
-            func_code: 0,
-            manufacturer: 0,
-            product: 0,
-            max_blk_size: 64,
-            cur_blk_size: 64,
-            enable_timeout_val: 1000,
-            tuples: ptr::null_mut(),
-            priv_: ptr::null_mut(),
-        },
-        RtSdioFunction {
-            card: ptr::null_mut(),
-            irq_handler: ptr::null_mut(),
-            num: 1,
-            func_code: 0,
-            manufacturer: 0,
-            product: 0,
-            max_blk_size: 64,
-            cur_blk_size: 64,
-            enable_timeout_val: 1000,
-            tuples: ptr::null_mut(),
-            priv_: ptr::null_mut(),
-        },
-        RtSdioFunction {
-            card: ptr::null_mut(),
-            irq_handler: ptr::null_mut(),
-            num: 2,
-            func_code: 0,
-            manufacturer: 0,
-            product: 0,
-            max_blk_size: 64,
-            cur_blk_size: 64,
-            enable_timeout_val: 1000,
-            tuples: ptr::null_mut(),
-            priv_: ptr::null_mut(),
-        },
-        RtSdioFunction::zero(3),
-        RtSdioFunction::zero(4),
-        RtSdioFunction::zero(5),
-        RtSdioFunction::zero(6),
-        RtSdioFunction::zero(7),
-    ]));
+    let funcs: &'static mut [RtSdioFunction; 8] =
+        alloc::boxed::Box::leak(alloc::boxed::Box::new([
+            RtSdioFunction {
+                card: ptr::null_mut(),
+                irq_handler: ptr::null_mut(),
+                num: 0,
+                func_code: 0,
+                manufacturer: 0,
+                product: 0,
+                max_blk_size: 64,
+                cur_blk_size: 64,
+                enable_timeout_val: 1000,
+                tuples: ptr::null_mut(),
+                priv_: ptr::null_mut(),
+            },
+            RtSdioFunction {
+                card: ptr::null_mut(),
+                irq_handler: ptr::null_mut(),
+                num: 1,
+                func_code: 0,
+                manufacturer: 0,
+                product: 0,
+                max_blk_size: 64,
+                cur_blk_size: 64,
+                enable_timeout_val: 1000,
+                tuples: ptr::null_mut(),
+                priv_: ptr::null_mut(),
+            },
+            RtSdioFunction {
+                card: ptr::null_mut(),
+                irq_handler: ptr::null_mut(),
+                num: 2,
+                func_code: 0,
+                manufacturer: 0,
+                product: 0,
+                max_blk_size: 64,
+                cur_blk_size: 64,
+                enable_timeout_val: 1000,
+                tuples: ptr::null_mut(),
+                priv_: ptr::null_mut(),
+            },
+            RtSdioFunction::zero(3),
+            RtSdioFunction::zero(4),
+            RtSdioFunction::zero(5),
+            RtSdioFunction::zero(6),
+            RtSdioFunction::zero(7),
+        ]));
 
     let card: &'static mut WicedCard = alloc::boxed::Box::leak(alloc::boxed::Box::new(WicedCard {
         host: ptr::null_mut(),
@@ -630,11 +612,7 @@ extern "C" fn sdio_io_rw_direct(
     if pdata.is_null() {
         return -1;
     }
-    let data = if rw != 0 {
-        unsafe { *pdata as u32 }
-    } else {
-        0
-    };
+    let data = if rw != 0 { unsafe { *pdata as u32 } } else { 0 };
     let arg = (if rw != 0 { 1u32 << 31 } else { 0 })
         | ((func & 7) << 28)
         | (if raw != 0 { 1u32 << 27 } else { 0 })
@@ -654,7 +632,12 @@ extern "C" fn sdio_io_rw_direct(
             0
         }
         Err(_) => {
-            defmt::error!("sdio cmd52 timeout: fn={} rw={} reg={=u32:#x}", func, rw, reg_addr);
+            defmt::error!(
+                "sdio cmd52 timeout: fn={} rw={} reg={=u32:#x}",
+                func,
+                rw,
+                reg_addr
+            );
             -5
         }
     }
@@ -684,7 +667,8 @@ extern "C" fn sdio_io_rw_extended_block(
             | (if op_code != 0 { 1u32 << 26 } else { 0 })
             | ((addr.wrapping_add(off) & 0x1ffff) << 9)
             | (count & 0x1ff);
-        let slice = unsafe { core::slice::from_raw_parts_mut(buf.add(off as usize), chunk as usize) };
+        let slice =
+            unsafe { core::slice::from_raw_parts_mut(buf.add(off as usize), chunk as usize) };
         let r = if rw != 0 {
             cmd53_write_sync(arg, slice)
         } else {
@@ -929,11 +913,7 @@ pub extern "C" fn atoi(s: *const c_char) -> c_int {
             v = v * 10 + (*p - b'0' as c_char) as i32;
             p = p.add(1);
         }
-        if neg {
-            -v
-        } else {
-            v
-        }
+        if neg { -v } else { v }
     }
 }
 
@@ -1002,11 +982,7 @@ pub extern "C" fn rt_tick_get() -> u32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_tick_from_millisecond(ms: i32) -> i32 {
-    if ms < 0 {
-        0xFFFF_FFFFu32 as i32
-    } else {
-        ms
-    }
+    if ms < 0 { 0xFFFF_FFFFu32 as i32 } else { ms }
 }
 
 #[unsafe(no_mangle)]
@@ -1223,12 +1199,7 @@ pub extern "C" fn rt_mq_send(mq: *mut c_void, buf: *const u8, size: u32) -> c_in
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_mq_recv(
-    mq: *mut c_void,
-    buf: *mut u8,
-    size: u32,
-    timeout: i32,
-) -> c_int {
+pub extern "C" fn rt_mq_recv(mq: *mut c_void, buf: *mut u8, size: u32, timeout: i32) -> c_int {
     if mq.is_null() || buf.is_null() {
         return -1;
     }
@@ -1381,7 +1352,11 @@ pub extern "C" fn rt_wlan_dev_indicate_event_handle(
                 e.ssid[..n].copy_from_slice(&info.ssid_val[..n]);
                 e.ssid_len = info.ssid_len;
                 e.bssid = info.bssid;
-                e.channel = if info.channel > 0 { info.channel as u16 } else { 0 };
+                e.channel = if info.channel > 0 {
+                    info.channel as u16
+                } else {
+                    0
+                };
                 e.security = info.security;
                 e.rssi = info.rssi;
                 store.entries[store.count] = e;
@@ -1431,12 +1406,7 @@ pub extern "C" fn rt_wlan_dev_report_data(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_wlan_dev_promisc_handler(
-    _dev: *mut c_void,
-    _data: *mut c_void,
-    _len: c_int,
-) {
-}
+pub extern "C" fn rt_wlan_dev_promisc_handler(_dev: *mut c_void, _data: *mut c_void, _len: c_int) {}
 
 // ---------------------------------------------------------------------------
 // 固件镜像读取 (W25Q128 0x180000 处存放 RBL 的原始固件负载)
@@ -1465,7 +1435,10 @@ pub extern "C" fn wiced_platform_resource_read(
     let mut done = 0usize;
     while done < avail {
         let n = (avail - done).min(512);
-        w25q128::read_raw(WIFI_IMG_FLASH_ADDR + offset + done as u32, &mut dst[done..done + n]);
+        w25q128::read_raw(
+            WIFI_IMG_FLASH_ADDR + offset + done as u32,
+            &mut dst[done..done + n],
+        );
         done += n;
     }
     avail as c_int
@@ -1548,8 +1521,14 @@ pub fn sta_join(ssid: &str, password: &str, security: i32) -> c_int {
         return -1;
     };
     let mut info = RtStaInfo {
-        ssid: RtWlanSsid { len: 0, val: [0; 33] },
-        key: RtWlanKey { len: 0, val: [0; 33] },
+        ssid: RtWlanSsid {
+            len: 0,
+            val: [0; 33],
+        },
+        key: RtWlanKey {
+            len: 0,
+            val: [0; 33],
+        },
         bssid: [0; 6],
         channel: 0,
         security,
@@ -1627,8 +1606,14 @@ pub fn sta_join_at(
         return -1;
     };
     let mut info = RtStaInfo {
-        ssid: RtWlanSsid { len: 0, val: [0; 33] },
-        key: RtWlanKey { len: 0, val: [0; 33] },
+        ssid: RtWlanSsid {
+            len: 0,
+            val: [0; 33],
+        },
+        key: RtWlanKey {
+            len: 0,
+            val: [0; 33],
+        },
         bssid,
         channel,
         security,
@@ -1685,5 +1670,8 @@ pub fn send_ethernet_frame(frame: &[u8]) -> bool {
 }
 
 pub fn last_event() -> (u8, u32) {
-    (EVENT_LAST.load(Ordering::Relaxed), EVENT_COUNT.load(Ordering::Relaxed))
+    (
+        EVENT_LAST.load(Ordering::Relaxed),
+        EVENT_COUNT.load(Ordering::Relaxed),
+    )
 }

@@ -210,16 +210,18 @@ struct PandoraView {
 impl PandoraView {
     fn new(net_state: Arc<Mutex<ChannelState>>, cx: &mut Context<Self>) -> Self {
         let net = ChannelView::snapshot(&net_state.lock().unwrap());
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let alive = this.update(cx, |view, cx| {
-                view.net = ChannelView::snapshot(&view.net_state.lock().unwrap());
-                cx.notify();
-            });
-            if alive.is_err() {
-                break;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let alive = this.update(cx, |view, cx| {
+                    view.net = ChannelView::snapshot(&view.net_state.lock().unwrap());
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
             }
         })
         .detach();
@@ -319,7 +321,12 @@ impl PandoraView {
                             .child(stat_box("GZ", s.gz.to_string())),
                     )
                     .child(section_label("温度"))
-                    .child(div().flex().gap_2().child(stat_box("TEMP ℃", format!("{:.1}", temp))))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(stat_box("TEMP ℃", format!("{:.1}", temp))),
+                    )
                     .child(
                         div()
                             .pt_1()
@@ -452,26 +459,24 @@ fn main() {
     }
 
     let net_for_ui = net_state.clone();
-    gpui_kit::application()
-        .with_assets(Assets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let mut options = TitleBar::window_options();
-            options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
-                point(px(120.0), px(120.0)),
-                size(px(980.0), px(640.0)),
-            )));
-            options.window_min_size = Some(size(px(720.0), px(480.0)));
-            options.window_decorations = Some(WindowDecorations::Client);
-            options.app_id = Some("pandora-desktop".into());
-            if let Some(titlebar) = options.titlebar.as_mut() {
-                titlebar.title = Some("Pandora IoT 桌面端".into());
-            }
-            let net = net_for_ui.clone();
-            gpui_kit::open_window(options, cx, move |_, cx| {
-                let net = net.clone();
-                cx.new(|cx| PandoraView::new(net, cx))
-            })
-            .detach_and_log_err(cx);
-        });
+    gpui_kit::application().with_assets(Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let mut options = TitleBar::window_options();
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds::new(
+            point(px(120.0), px(120.0)),
+            size(px(980.0), px(640.0)),
+        )));
+        options.window_min_size = Some(size(px(720.0), px(480.0)));
+        options.window_decorations = Some(WindowDecorations::Client);
+        options.app_id = Some("pandora-desktop".into());
+        if let Some(titlebar) = options.titlebar.as_mut() {
+            titlebar.title = Some("Pandora IoT 桌面端".into());
+        }
+        let net = net_for_ui.clone();
+        gpui_kit::open_window(options, cx, move |_, cx| {
+            let net = net.clone();
+            cx.new(|cx| PandoraView::new(net, cx))
+        })
+        .detach_and_log_err(cx);
+    });
 }

@@ -4,11 +4,11 @@
 //! SPI3: PB3=SCK, PB5=MOSI; 控制脚: PB4=DC, PB6=RST, PD7=CS, PB7=背光
 //! 初始化序列移植自正点原子实验10 TFTLCD显示实验 (lcd.c)
 
+use embassy_stm32::Peri;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::mode::Blocking;
-use embassy_stm32::spi::mode::Master;
 use embassy_stm32::spi::Spi;
-use embassy_stm32::Peri;
+use embassy_stm32::spi::mode::Master;
 use embassy_time::{Duration, Timer};
 
 use crate::font::FONT_1608;

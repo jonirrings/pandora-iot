@@ -262,9 +262,10 @@ impl NodeConfig {
                     if val.is_empty() || val.len() > 63 {
                         return false;
                     }
-                    if !val.iter().all(|&c| {
-                        c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.'
-                    }) {
+                    if !val
+                        .iter()
+                        .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.')
+                    {
                         return false;
                     }
                     hostname[..val.len()].copy_from_slice(val);

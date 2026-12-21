@@ -5,7 +5,7 @@
 
 use crate::fat32::Fat32;
 use crate::jpeg;
-use crate::lcd::{Lcd, LCD_HEIGHT, LCD_WIDTH};
+use crate::lcd::{LCD_HEIGHT, LCD_WIDTH, Lcd};
 use crate::sd_card::SdCard;
 
 pub const JPEG_MAX_FILE: u32 = 32 * 1024;
@@ -80,11 +80,7 @@ pub fn draw_bmp(sd: &mut SdCard, lcd: &mut Lcd, path: &str) -> bool {
     let h = rd32(&hdr, 22) as i32;
     let bpp = rd16(&hdr, 28);
     let comp = rd32(&hdr, 30);
-    if w != LCD_WIDTH as i32
-        || h.unsigned_abs() != LCD_HEIGHT as u32
-        || bpp != 24
-        || comp != 0
-    {
+    if w != LCD_WIDTH as i32 || h.unsigned_abs() != LCD_HEIGHT as u32 || bpp != 24 || comp != 0 {
         defmt::warn!(
             "PIC: unsupported BMP {}x{} bpp={} comp={}",
             w as i32,

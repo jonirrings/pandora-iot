@@ -381,11 +381,7 @@ impl Fat32 {
     /// 按路径查找文件 (不返回目录)
     pub fn find_path(&self, sd: &mut SdCard, path: &str) -> Option<FileEntry> {
         let e = self.find_path_any(sd, path)?;
-        if e.attr & 0x10 != 0 {
-            None
-        } else {
-            Some(e)
-        }
+        if e.attr & 0x10 != 0 { None } else { Some(e) }
     }
 
     /// 读取文件开头最多 buf.len() 字节；返回实际读到的字节数
@@ -506,7 +502,6 @@ impl Fat32 {
     }
 }
 
-
 // ---------------------------------------------------------------------------
 // FAT32 写入支持 (录音 WAV 保存): 新建 8.3 文件、分配簇、顺序写扇区、更新目录项
 // ---------------------------------------------------------------------------
@@ -550,13 +545,7 @@ pub struct FileCursor {
 }
 
 impl FileCursor {
-    pub fn new(
-        fs: &Fat32,
-        sd: &mut SdCard,
-        file: FileEntry,
-        start: u32,
-        len: u32,
-    ) -> Option<Self> {
+    pub fn new(fs: &Fat32, sd: &mut SdCard, file: FileEntry, start: u32, len: u32) -> Option<Self> {
         if start > file.size || file.cluster < 2 {
             return None;
         }
@@ -1418,11 +1407,7 @@ impl Fat32 {
             if ch >= 0x80 {
                 return None;
             }
-            buf[i] = if ch.is_ascii_uppercase() {
-                ch + 32
-            } else {
-                ch
-            };
+            buf[i] = if ch.is_ascii_uppercase() { ch + 32 } else { ch };
         }
         core::str::from_utf8(&buf[..b.len()]).ok()
     }
@@ -1534,7 +1519,11 @@ fn format_short_name(raw: &[u8]) -> ([u8; 13], usize) {
     let mut pos = 0usize;
     for &b in &raw[..nlen] {
         if pos < out.len() {
-            out[pos] = if b.is_ascii_lowercase() { b } else { b.to_ascii_lowercase() };
+            out[pos] = if b.is_ascii_lowercase() {
+                b
+            } else {
+                b.to_ascii_lowercase()
+            };
             pos += 1;
         }
     }
@@ -1545,7 +1534,11 @@ fn format_short_name(raw: &[u8]) -> ([u8; 13], usize) {
         }
         for &b in &raw[8..8 + elen] {
             if pos < out.len() {
-                out[pos] = if b.is_ascii_lowercase() { b } else { b.to_ascii_lowercase() };
+                out[pos] = if b.is_ascii_lowercase() {
+                    b
+                } else {
+                    b.to_ascii_lowercase()
+                };
                 pos += 1;
             }
         }

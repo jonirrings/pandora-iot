@@ -8,15 +8,13 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 
+use embassy_stm32::Peri;
 use embassy_stm32::gpio::{AfType, Flex, OutputType, Speed};
 use embassy_stm32::pac::TIM5;
 use embassy_stm32::peripherals::{PA0, PA1, TIM5 as TIM5_PERIPH};
 use embassy_stm32::time::Hertz;
-use embassy_stm32::timer::low_level::{
-    CountingMode, OutputCompareMode, OutputPolarity, Timer,
-};
 use embassy_stm32::timer::Channel;
-use embassy_stm32::Peri;
+use embassy_stm32::timer::low_level::{CountingMode, OutputCompareMode, OutputPolarity, Timer};
 
 pub const PWM_MAX: u16 = 1000;
 const SWEEP_MIN: u16 = 500;
@@ -41,7 +39,11 @@ fn write_duty(ch1: u16, ch2: u16) {
 }
 
 /// 初始化 TIM5 PWM 输出 (PA0=CH1, PA1=CH2, AF2, 推挽)
-pub fn init(tim_peri: Peri<'static, TIM5_PERIPH>, pa0: Peri<'static, PA0>, pa1: Peri<'static, PA1>) {
+pub fn init(
+    tim_peri: Peri<'static, TIM5_PERIPH>,
+    pa0: Peri<'static, PA0>,
+    pa1: Peri<'static, PA1>,
+) {
     let mut tim = Timer::new(tim_peri);
 
     let mut motor_a = Flex::new(pa0);

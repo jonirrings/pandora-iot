@@ -4,6 +4,7 @@
 //! 引脚: PE10=CLK, PE11=CS, PE12-15=IO0-3 (AF10), STM32 QUADSPI 外设
 //! 使用 embassy-stm32 的 Qspi 阻塞模式驱动 (bank1 单线间接模式)
 
+use embassy_stm32::Peri;
 use embassy_stm32::mode::Blocking;
 use embassy_stm32::peripherals::QUADSPI;
 use embassy_stm32::qspi::enums::{
@@ -11,7 +12,6 @@ use embassy_stm32::qspi::enums::{
     SampleShifting,
 };
 use embassy_stm32::qspi::{Config as QspiConfig, Qspi, TransferConfig};
-use embassy_stm32::Peri;
 
 pub type QspiBus = Qspi<'static, QUADSPI, Blocking>;
 
@@ -61,8 +61,10 @@ impl W25q128 {
     /// 读状态寄存器 1
     pub fn read_status(&mut self) -> u8 {
         let mut s = [0u8; 1];
-        self.qspi
-            .blocking_read(&mut s, Self::transfer(CMD_READ_STATUS, None, QspiWidth::SING));
+        self.qspi.blocking_read(
+            &mut s,
+            Self::transfer(CMD_READ_STATUS, None, QspiWidth::SING),
+        );
         s[0]
     }
 
@@ -74,15 +76,19 @@ impl W25q128 {
 
     /// 读数据 (线性地址)
     pub fn read(&mut self, addr: u32, buf: &mut [u8]) {
-        self.qspi
-            .blocking_read(buf, Self::transfer(CMD_READ_DATA, Some(addr), QspiWidth::SING));
+        self.qspi.blocking_read(
+            buf,
+            Self::transfer(CMD_READ_DATA, Some(addr), QspiWidth::SING),
+        );
     }
 
     /// 页编程 (不超过 256 字节, 不跨页, 调用前无需 write_enable)
     pub fn write(&mut self, addr: u32, buf: &[u8]) {
         self.write_enable();
-        self.qspi
-            .blocking_write(buf, Self::transfer(CMD_PAGE_PROGRAM, Some(addr), QspiWidth::SING));
+        self.qspi.blocking_write(
+            buf,
+            Self::transfer(CMD_PAGE_PROGRAM, Some(addr), QspiWidth::SING),
+        );
     }
 
     /// 擦除 4KB 扇区

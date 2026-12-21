@@ -5,7 +5,9 @@
 use core::sync::atomic::Ordering;
 
 use embassy_stm32::gpio::Output;
-use embassy_stm32::interrupt::typelevel::{EXTI1, EXTI9_5, EXTI15_10, Handler, Interrupt, RTC_WKUP, TIM2, TIM4};
+use embassy_stm32::interrupt::typelevel::{
+    EXTI1, EXTI9_5, EXTI15_10, Handler, Interrupt, RTC_WKUP, TIM2, TIM4,
+};
 use embassy_stm32::pac::exti::regs::Lines;
 
 use crate::ir;
@@ -112,9 +114,7 @@ embassy_stm32::bind_interrupts!(struct Tim4Irqs {
 struct Exti1Handler;
 impl Handler<EXTI1> for Exti1Handler {
     unsafe fn on_interrupt() {
-        embassy_stm32::pac::EXTI
-            .pr(0)
-            .write_value(Lines(1 << 1));
+        embassy_stm32::pac::EXTI.pr(0).write_value(Lines(1 << 1));
         IR_WAKE_PENDING.store(true, Ordering::Relaxed);
     }
 }
@@ -125,9 +125,7 @@ impl Handler<RTC_WKUP> for RtcWkupHandler {
     unsafe fn on_interrupt() {
         let rtc = embassy_stm32::pac::RTC;
         rtc.isr().modify(|w| w.set_wutf(false));
-        embassy_stm32::pac::EXTI
-            .pr(0)
-            .write_value(Lines(1 << 20));
+        embassy_stm32::pac::EXTI.pr(0).write_value(Lines(1 << 20));
     }
 }
 
@@ -299,21 +297,19 @@ pub(crate) fn stop2_wfi() {
     use embassy_stm32::pac::{EXTI, PWR, RCC};
     let mut scb: cortex_m::peripheral::SCB = unsafe { core::mem::transmute(()) };
     cortex_m::interrupt::free(|_| {
-        {
-            RCC.cfgr().modify(|w| w.set_stopwuck(Stopwuck::HSI));
-            PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP2));
-            EXTI.pr(0).write_value(Lines(0xFFFF_FFFF));
-            EXTI.pr(1).write_value(Lines(0xFFFF_FFFF));
-            EXTI1::unpend();
-            EXTI9_5::unpend();
-            EXTI15_10::unpend();
-            RTC_WKUP::unpend();
-            scb.set_sleepdeep();
-            cortex_m::asm::dsb();
-            cortex_m::asm::wfi();
-            scb.clear_sleepdeep();
-            PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP0));
-        }
+        RCC.cfgr().modify(|w| w.set_stopwuck(Stopwuck::HSI));
+        PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP2));
+        EXTI.pr(0).write_value(Lines(0xFFFF_FFFF));
+        EXTI.pr(1).write_value(Lines(0xFFFF_FFFF));
+        EXTI1::unpend();
+        EXTI9_5::unpend();
+        EXTI15_10::unpend();
+        RTC_WKUP::unpend();
+        scb.set_sleepdeep();
+        cortex_m::asm::dsb();
+        cortex_m::asm::wfi();
+        scb.clear_sleepdeep();
+        PWR.cr1().modify(|w| w.set_lpms(Lpms::STOP0));
     });
 }
 
@@ -416,9 +412,7 @@ pub(crate) fn standby_loop(
     embassy_stm32::pac::EXTI
         .imr(0)
         .modify(|w| w.set_line(1, false));
-    embassy_stm32::pac::EXTI
-        .pr(0)
-        .write_value(Lines(1 << 1));
+    embassy_stm32::pac::EXTI.pr(0).write_value(Lines(1 << 1));
     EXTI1::unpend();
     ir::arm_after_wake();
     TIM2::unpend();
@@ -445,4 +439,3 @@ pub(crate) fn wwdg_pet() {
         iwdg_pet_hw();
     }
 }
-

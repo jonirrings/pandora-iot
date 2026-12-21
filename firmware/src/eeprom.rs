@@ -10,8 +10,8 @@ use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_stm32::flash::{Blocking, Flash};
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
 pub const EEPROM_BASE: u32 = 0x0807_F800;
@@ -73,9 +73,7 @@ fn u32_le(b: &[u8]) -> u32 {
 /// 读取 EEPROM 记录；返回 (数据长度, 数据缓冲) 或 None (空/损坏)
 pub fn read(flash: &mut Flash<'static, Blocking>) -> Option<(usize, [u8; DATA_MAX])> {
     let mut buf = [0u8; RECORD_LEN];
-    flash
-        .blocking_read(EEPROM_OFFSET, &mut buf)
-        .ok()?;
+    flash.blocking_read(EEPROM_OFFSET, &mut buf).ok()?;
     if &buf[0..4] != MAGIC {
         EEPROM_VALID.store(false, Ordering::Relaxed);
         cache_clear();
@@ -118,9 +116,7 @@ pub fn write(flash: &mut Flash<'static, Blocking>, text: &[u8]) -> Result<usize,
         .blocking_erase(EEPROM_OFFSET, EEPROM_OFFSET + PAGE_SIZE)
         .map_err(|_| ())?;
     crate::wwdg_pet();
-    flash
-        .blocking_write(EEPROM_OFFSET, &rec)
-        .map_err(|_| ())?;
+    flash.blocking_write(EEPROM_OFFSET, &rec).map_err(|_| ())?;
     crate::wwdg_pet();
     // 回读校验
     let mut check = [0u8; RECORD_LEN];

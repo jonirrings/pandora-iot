@@ -80,7 +80,12 @@ pub fn new_class<'d, D: embassy_usb::driver::Driver<'d>>(
 ) -> (D::EndpointOut, D::EndpointIn) {
     let mut func = builder.function(USB_CLASS_MSC, USB_SUBCLASS_SCSI, USB_PROTOCOL_BULK_ONLY);
     let mut iface = func.interface();
-    let mut alt = iface.alt_setting(USB_CLASS_MSC, USB_SUBCLASS_SCSI, USB_PROTOCOL_BULK_ONLY, None);
+    let mut alt = iface.alt_setting(
+        USB_CLASS_MSC,
+        USB_SUBCLASS_SCSI,
+        USB_PROTOCOL_BULK_ONLY,
+        None,
+    );
     let ep_out = alt.endpoint_bulk_out(None, BULK_EP_SIZE);
     let ep_in = alt.endpoint_bulk_in(None, BULK_EP_SIZE);
     drop(func);

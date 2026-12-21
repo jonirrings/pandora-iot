@@ -5,8 +5,8 @@
 //! 总线 1: SCL=PD6, SDA=PC1  (AHT10 @0x38)
 //! 时序与操作序列对齐正点原子裸机例程 myiic.c: 半周期约 2us。
 
-use embassy_stm32::gpio::{Flex, Pin, Pull, Speed};
 use embassy_stm32::Peri;
+use embassy_stm32::gpio::{Flex, Pin, Pull, Speed};
 
 #[inline(always)]
 fn delay() {

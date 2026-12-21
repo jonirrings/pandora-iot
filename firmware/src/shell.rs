@@ -316,15 +316,11 @@ pub(crate) fn console_reply(uart: &mut UartTx<'static, Blocking>, from_usb: bool
     crate::wwdg_pet();
 }
 
-
 fn fmt_size(size: u32, out: &mut LineBuf) {
     let _ = core::fmt::write(out, format_args!("{}", size));
 }
 
-async fn cmd_fs(
-    ctx: &mut ShellCtx<'_>,
-    cmd: ConsoleCmd<'_>,
-) {
+async fn cmd_fs(ctx: &mut ShellCtx<'_>, cmd: ConsoleCmd<'_>) {
     let from_usb = ctx.from_usb;
     if !ctx.info.sd_ok {
         console_reply(ctx.uart, from_usb, "ERR TF not ready");
@@ -428,7 +424,10 @@ async fn cmd_fs(
                 }
                 Err(()) => {
                     let mut lb = LineBuf::new();
-                    let _ = core::fmt::write(&mut lb, format_args!("ERR rmdir failed (non-empty?): {}", p));
+                    let _ = core::fmt::write(
+                        &mut lb,
+                        format_args!("ERR rmdir failed (non-empty?): {}", p),
+                    );
                     console_reply(ctx.uart, from_usb, lb.as_str());
                 }
             }
@@ -462,15 +461,39 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
         ConsoleCmd::Help => {
             console_reply(ctx.uart, from_usb, "USMART commands:");
             console_reply(ctx.uart, from_usb, " help | status | page <1-15|next|prev>");
-            console_reply(ctx.uart, from_usb, " vol <0-33|+|-> | play [n] | pause | stop | next | lastrec");
-            console_reply(ctx.uart, from_usb, " rec [start|stop] | led on|off|auto|red|green|blue");
-            console_reply(ctx.uart, from_usb, " dac on|off|step | beep [ms] | ntp | ping");
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " vol <0-33|+|-> | play [n] | pause | stop | next | lastrec",
+            );
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " rec [start|stop] | led on|off|auto|red|green|blue",
+            );
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " dac on|off|step | beep [ms] | ntp | ping",
+            );
             console_reply(ctx.uart, from_usb, " imu on|off|raw|scaled");
             console_reply(ctx.uart, from_usb, " wifi [join|status]");
-            console_reply(ctx.uart, from_usb, " pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status");
-            console_reply(ctx.uart, from_usb, " dma [bytes<=256] | dsp | ir [clear] | irtx [key] [rep<=4]");
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " pwm on|off|sweep|ch1 <0-1000>|ch2 <0-1000>|status",
+            );
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " dma [bytes<=256] | dsp | ir [clear] | irtx [key] [rep<=4]",
+            );
             console_reply(ctx.uart, from_usb, " ee [read|write <text>|clear]");
-            console_reply(ctx.uart, from_usb, " ls [dir] | stat <path> | rm <file> | rmdir <dir> | df");
+            console_reply(
+                ctx.uart,
+                from_usb,
+                " ls [dir] | stat <path> | rm <file> | rmdir <dir> | df",
+            );
         }
         ConsoleCmd::Status => {
             let mut lb = LineBuf::new();
@@ -497,7 +520,11 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             *ctx.footer_changed = true;
         }
         ConsoleCmd::PrevPage => {
-            let t = if *ctx.page == 0 { PAGE_COUNT - 1 } else { *ctx.page - 1 };
+            let t = if *ctx.page == 0 {
+                PAGE_COUNT - 1
+            } else {
+                *ctx.page - 1
+            };
             ui::request_page(ctx.page, ctx.page_changed, t);
             *ctx.footer_changed = true;
         }
@@ -520,10 +547,16 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
         }
         ConsoleCmd::Play(t) => {
             let st = audio::state();
-            if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED || st == audio::STATE_RECORDING {
+            if st == audio::STATE_PLAYING
+                || st == audio::STATE_PAUSED
+                || st == audio::STATE_RECORDING
+            {
                 let _ = audio::send(audio::AudioCmd::Stop);
             }
-            if es8388::configure_playback(ctx.i2c, AUDIO_VOLUME.load(core::sync::atomic::Ordering::Relaxed)) {
+            if es8388::configure_playback(
+                ctx.i2c,
+                AUDIO_VOLUME.load(core::sync::atomic::Ordering::Relaxed),
+            ) {
                 let track = if t == 255 { audio::track() } else { t };
                 let _ = audio::send(audio::AudioCmd::StartPlay(track));
                 console_reply(ctx.uart, from_usb, "OK play");
@@ -548,7 +581,10 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             console_reply(ctx.uart, from_usb, "OK next");
         }
         ConsoleCmd::LastRec => {
-            if es8388::configure_playback(ctx.i2c, AUDIO_VOLUME.load(core::sync::atomic::Ordering::Relaxed)) {
+            if es8388::configure_playback(
+                ctx.i2c,
+                AUDIO_VOLUME.load(core::sync::atomic::Ordering::Relaxed),
+            ) {
                 let _ = audio::send(audio::AudioCmd::StartPlayLastRecord);
                 console_reply(ctx.uart, from_usb, "OK lastrec");
             } else {
@@ -563,7 +599,10 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
                 _ => st != audio::STATE_RECORDING,
             };
             if start {
-                if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED || st == audio::STATE_RECORDING {
+                if st == audio::STATE_PLAYING
+                    || st == audio::STATE_PAUSED
+                    || st == audio::STATE_RECORDING
+                {
                     let _ = audio::send(audio::AudioCmd::Stop);
                 }
                 if es8388::configure_record(ctx.i2c) {
@@ -580,14 +619,30 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
         ConsoleCmd::LedOn | ConsoleCmd::LedOff => {
             let on = matches!(cmd, ConsoleCmd::LedOn);
             LED_ENABLED.store(on, core::sync::atomic::Ordering::Relaxed);
-            ui::apply_rgb(ctx.red, ctx.green, ctx.blue, on, LED_MODE.load(core::sync::atomic::Ordering::Relaxed));
+            ui::apply_rgb(
+                ctx.red,
+                ctx.green,
+                ctx.blue,
+                on,
+                LED_MODE.load(core::sync::atomic::Ordering::Relaxed),
+            );
             *ctx.led_changed = true;
             *ctx.footer_changed = true;
-            console_reply(ctx.uart, from_usb, if on { "OK led on" } else { "OK led off" });
+            console_reply(
+                ctx.uart,
+                from_usb,
+                if on { "OK led on" } else { "OK led off" },
+            );
         }
         ConsoleCmd::LedMode(m) => {
             LED_MODE.store(m, core::sync::atomic::Ordering::Relaxed);
-            ui::apply_rgb(ctx.red, ctx.green, ctx.blue, LED_ENABLED.load(core::sync::atomic::Ordering::Relaxed), m);
+            ui::apply_rgb(
+                ctx.red,
+                ctx.green,
+                ctx.blue,
+                LED_ENABLED.load(core::sync::atomic::Ordering::Relaxed),
+                m,
+            );
             *ctx.led_changed = true;
             *ctx.footer_changed = true;
             console_reply(ctx.uart, from_usb, "OK led mode");
@@ -603,7 +658,11 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             if *ctx.page == PAGE_DIAG {
                 ui::update_diag_dynamic(ctx.lcd);
             }
-            console_reply(ctx.uart, from_usb, if on { "OK dac on" } else { "OK dac off" });
+            console_reply(
+                ctx.uart,
+                from_usb,
+                if on { "OK dac on" } else { "OK dac off" },
+            );
         }
         ConsoleCmd::DacStep => {
             if DAC_ENABLED.load(core::sync::atomic::Ordering::Relaxed) {
@@ -637,7 +696,15 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             if let Some(net) = ctx.net_stack.as_deref_mut() {
                 let ok = net.send(b"$PING\r\n");
                 net.poll();
-                console_reply(ctx.uart, from_usb, if ok { "OK ping sent" } else { "ERR tcp not connected" });
+                console_reply(
+                    ctx.uart,
+                    from_usb,
+                    if ok {
+                        "OK ping sent"
+                    } else {
+                        "ERR tcp not connected"
+                    },
+                );
             } else {
                 console_reply(ctx.uart, from_usb, "ERR net not ready");
             }
@@ -645,12 +712,24 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
         ConsoleCmd::ImuTelem(on) => {
             IMU_TELEMETRY_ENABLED.store(on, core::sync::atomic::Ordering::Relaxed);
             *ctx.footer_changed = true;
-            console_reply(ctx.uart, from_usb, if on { "OK imu telemetry on" } else { "OK imu telemetry off" });
+            console_reply(
+                ctx.uart,
+                from_usb,
+                if on {
+                    "OK imu telemetry on"
+                } else {
+                    "OK imu telemetry off"
+                },
+            );
         }
         ConsoleCmd::ImuScaled(sc) => {
             IMU_SCALED.store(sc, core::sync::atomic::Ordering::Relaxed);
             *ctx.footer_changed = true;
-            console_reply(ctx.uart, from_usb, if sc { "OK imu scaled" } else { "OK imu raw" });
+            console_reply(
+                ctx.uart,
+                from_usb,
+                if sc { "OK imu scaled" } else { "OK imu raw" },
+            );
         }
         ConsoleCmd::WifiJoin => {
             let st = WIFI_STATE.load(core::sync::atomic::Ordering::Relaxed);
@@ -665,7 +744,11 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
                 let mut lb = LineBuf::new();
                 let _ = core::fmt::write(
                     &mut lb,
-                    format_args!("ERR wifi not ready state={} err={}", st as u32, WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed)),
+                    format_args!(
+                        "ERR wifi not ready state={} err={}",
+                        st as u32,
+                        WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed)
+                    ),
                 );
                 console_reply(ctx.uart, from_usb, lb.as_str());
             }
@@ -684,7 +767,12 @@ pub(crate) async fn execute(ctx: &mut ShellCtx<'_>, line: &str) {
             };
             let _ = core::fmt::write(
                 &mut lb,
-                format_args!("wifi state={} err={} tx={}", state, WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed), NET_TX_COUNT.load(core::sync::atomic::Ordering::Relaxed)),
+                format_args!(
+                    "wifi state={} err={} tx={}",
+                    state,
+                    WIFI_LAST_ERR.load(core::sync::atomic::Ordering::Relaxed),
+                    NET_TX_COUNT.load(core::sync::atomic::Ordering::Relaxed)
+                ),
             );
             console_reply(ctx.uart, from_usb, lb.as_str());
         }

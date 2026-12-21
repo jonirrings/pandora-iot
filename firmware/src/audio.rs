@@ -5,15 +5,15 @@
 //! - SAI1 Block B: Slave RX 同步录音 (录音时使用)
 //! - 使用未使用的 SRAM2 (0x10004000 起) 存放 DMA 环形缓冲与 PCM 转换缓冲，避免占用主 SRAM 栈。
 
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
+use embassy_stm32::Peri;
 use embassy_stm32::peripherals::{DMA2_CH1, DMA2_CH2, PE2, PE3, PE4, PE5, PE6, SAI1};
 use embassy_stm32::sai::{
-    self, Config, DataSize, FifoThreshold, FrameSyncDefinition, FrameSyncOffset,
-    FrameSyncPolarity, MasterClockDivider, Mode, OutputDrive, Protocol, Sai, SlotSize,
-    StereoMono, SyncInput, TxRx, word,
+    self, Config, DataSize, FifoThreshold, FrameSyncDefinition, FrameSyncOffset, FrameSyncPolarity,
+    MasterClockDivider, Mode, OutputDrive, Protocol, Sai, SlotSize, StereoMono, SyncInput, TxRx,
+    word,
 };
-use embassy_stm32::Peri;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::mutex::Mutex;
@@ -23,11 +23,8 @@ use crate::fat32::{self, Fat32, FatFileWriter, FileCursor};
 use crate::sd_card::SdCard;
 
 pub const TRACK_COUNT: usize = 3;
-pub const TRACK_PATHS: [&str; TRACK_COUNT] = [
-    "AUDIO/TONE.WAV",
-    "AUDIO/CHORD.WAV",
-    "AUDIO/STEREO.WAV",
-];
+pub const TRACK_PATHS: [&str; TRACK_COUNT] =
+    ["AUDIO/TONE.WAV", "AUDIO/CHORD.WAV", "AUDIO/STEREO.WAV"];
 pub const TRACK_NAMES: [&str; TRACK_COUNT] = ["TONE.WAV", "CHORD.WAV", "STEREO.WAV"];
 
 pub const STATE_IDLE: u8 = 0;
@@ -118,8 +115,16 @@ embassy_stm32::bind_interrupts!(struct AudioDmaIrqs {
 fn sai_config(tx: bool) -> Config {
     let mut c = Config::new();
     c.mode = if tx { Mode::Master } else { Mode::Slave };
-    c.tx_rx = if tx { TxRx::Transmitter } else { TxRx::Receiver };
-    c.sync_input = if tx { SyncInput::None } else { SyncInput::Internal };
+    c.tx_rx = if tx {
+        TxRx::Transmitter
+    } else {
+        TxRx::Receiver
+    };
+    c.sync_input = if tx {
+        SyncInput::None
+    } else {
+        SyncInput::Internal
+    };
     c.protocol = Protocol::Free;
     c.slot_size = SlotSize::Channel32;
     c.slot_count = word::U4(2);
@@ -134,7 +139,11 @@ fn sai_config(tx: bool) -> Config {
     c.frame_sync_definition = FrameSyncDefinition::ChannelIdentification;
     c.frame_length = 64;
     // 官方例程: TX 用 RisingEdge 宏 -> 硬件 CKSTR=0；RX 用 RisingEdge -> CKSTR=1
-    c.clock_strobe = if tx { sai::ClockStrobe::Falling } else { sai::ClockStrobe::Rising };
+    c.clock_strobe = if tx {
+        sai::ClockStrobe::Falling
+    } else {
+        sai::ClockStrobe::Rising
+    };
     c.output_drive = OutputDrive::Immediately;
     c.master_clock_divider = MasterClockDivider::DIV4; // MCKDIV raw=2 -> /4
     c.nodiv = false;
@@ -299,7 +308,14 @@ async fn run_playback(
             match cmd {
                 AudioCmd::TogglePause => {
                     ctx.paused = !ctx.paused;
-                    STATE.store(if ctx.paused { STATE_PAUSED } else { STATE_PLAYING }, Ordering::Relaxed);
+                    STATE.store(
+                        if ctx.paused {
+                            STATE_PAUSED
+                        } else {
+                            STATE_PLAYING
+                        },
+                        Ordering::Relaxed,
+                    );
                     defmt::info!("AUDIO: pause={}", ctx.paused);
                 }
                 AudioCmd::Stop => {
@@ -310,7 +326,11 @@ async fn run_playback(
                     ctx.cursor = None;
                     ctx.wav = None;
                     pos_frames = 0;
-                    defmt::info!("AUDIO: next track -> {}/{}", ctx.track as u32 + 1, playlist.count as u32);
+                    defmt::info!(
+                        "AUDIO: next track -> {}/{}",
+                        ctx.track as u32 + 1,
+                        playlist.count as u32
+                    );
                 }
                 AudioCmd::SetTrack(t) => {
                     ctx.track = (t as usize) % playlist.count;
@@ -505,7 +525,8 @@ async fn run_recording(
         core::ptr::write_bytes(AUDIO_REC_TX_ADDR as *mut u8, 0, REC_TX_RING_U16 * 2);
         core::ptr::write_bytes(AUDIO_RING_ADDR as *mut u8, 0, RING_U16 * 2);
     }
-    let tx_buf = unsafe { core::slice::from_raw_parts_mut(AUDIO_REC_TX_ADDR as *mut u16, REC_TX_RING_U16) };
+    let tx_buf =
+        unsafe { core::slice::from_raw_parts_mut(AUDIO_REC_TX_ADDR as *mut u16, REC_TX_RING_U16) };
     let rx_buf = unsafe { core::slice::from_raw_parts_mut(AUDIO_RING_ADDR as *mut u16, RING_U16) };
     let (sub_a, sub_b) = sai::split_subblocks(unsafe { sai_peri.clone_unchecked() });
     let mut tx: Sai<'static, SAI1, u16> = Sai::new_asynchronous_with_mclk(
@@ -654,7 +675,11 @@ pub async fn audio_task(
 ) {
     // 音频缓冲区位于 RAM2 0x10004100..0x10008000；清零 chunk/pcm 区
     unsafe {
-        core::ptr::write_bytes(AUDIO_CHUNK_ADDR as *mut u8, 0, 0x1000_5000 - AUDIO_CHUNK_ADDR);
+        core::ptr::write_bytes(
+            AUDIO_CHUNK_ADDR as *mut u8,
+            0,
+            0x1000_5000 - AUDIO_CHUNK_ADDR,
+        );
     }
     STATE.store(STATE_IDLE, Ordering::Relaxed);
     loop {

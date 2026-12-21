@@ -6,7 +6,7 @@ use crate::config::NodeConfig;
 use crate::fat32::{self, Fat32};
 use crate::font_zh;
 use crate::sd_card::SdCard;
-use crate::state::{SysInfo, FW_BAD, FW_ERROR, FW_FLASHED, FW_NO_FILE, FW_UNKNOWN, FW_UP_TO_DATE};
+use crate::state::{FW_BAD, FW_ERROR, FW_FLASHED, FW_NO_FILE, FW_UNKNOWN, FW_UP_TO_DATE, SysInfo};
 use crate::w25q128::W25q128;
 use crate::wiced;
 
@@ -177,7 +177,8 @@ pub(crate) fn handle_sd_mounted(
                         defmt::info!("TF font: W25Q128 @0x200000 already up-to-date");
                     } else {
                         defmt::info!("TF font: flashing {} bytes to W25Q128 @0x200000...", total);
-                        if flash_write_file(flash, &fs, sd, ff, 0, total, font_zh::FONT_FLASH_ADDR) {
+                        if flash_write_file(flash, &fs, sd, ff, 0, total, font_zh::FONT_FLASH_ADDR)
+                        {
                             let mut vh = [0u8; 32];
                             flash.read(font_zh::FONT_FLASH_ADDR, &mut vh);
                             if vh == hdr {
@@ -230,7 +231,15 @@ pub(crate) fn handle_sd_mounted(
         }
         Ok(false) => {
             defmt::info!("TF FW: flashing {} bytes to W25Q128 @0x180000...", img_size);
-            if !flash_write_file(flash, &fs, sd, file, 96, img_size, wiced::WIFI_IMG_FLASH_ADDR) {
+            if !flash_write_file(
+                flash,
+                &fs,
+                sd,
+                file,
+                96,
+                img_size,
+                wiced::WIFI_IMG_FLASH_ADDR,
+            ) {
                 info.fw_status = FW_ERROR;
                 defmt::error!("TF FW: write failed");
                 return;
@@ -252,4 +261,3 @@ pub(crate) fn handle_sd_mounted(
         }
     }
 }
-

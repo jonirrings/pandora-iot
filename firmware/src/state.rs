@@ -3,7 +3,7 @@
 //! 全局共享状态与页面常量。
 //! 主循环、页面绘制、待机电源管理和命令行模块通过这里的原子量/静态量交换信息。
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
@@ -114,10 +114,22 @@ pub static NET_NTP_SOURCE: AtomicU8 = AtomicU8::new(0);
 pub static NET_NTP_VALID: AtomicBool = AtomicBool::new(false);
 pub static NET_NTP_IS_V6: AtomicBool = AtomicBool::new(false);
 pub static NET_NTP_ADDR: [AtomicU8; 16] = [
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
 ];
 pub static NET_IP_VALID: AtomicBool = AtomicBool::new(false);
 pub static NET_LOCAL_IP: [AtomicU8; 4] = [
@@ -129,17 +141,41 @@ pub static NET_LOCAL_IP: [AtomicU8; 4] = [
 pub static NET_TARGET_VALID: AtomicBool = AtomicBool::new(false);
 pub static NET_TARGET_IS_V6: AtomicBool = AtomicBool::new(false);
 pub static NET_TARGET_ADDR: [AtomicU8; 16] = [
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
 ];
 pub static NET_LOCAL_V6_VALID: AtomicBool = AtomicBool::new(false);
 pub static NET_LOCAL_V6: [AtomicU8; 16] = [
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
-    AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
+    AtomicU8::new(0),
 ];
 
 /// 固定大小栈缓冲, 用于格式化一行文本

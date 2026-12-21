@@ -174,10 +174,8 @@ impl SdCard {
                 + ((csd[10] & 128) >> 7) as u32
                 + (((csd[9] & 3) << 1) as u32)
                 + 2;
-            let csize = ((csd[8] >> 6) as u32)
-                + ((csd[7] as u32) << 2)
-                + (((csd[6] & 3) as u32) << 10)
-                + 1;
+            let csize =
+                ((csd[8] >> 6) as u32) + ((csd[7] as u32) << 2) + (((csd[6] & 3) as u32) << 10) + 1;
             csize << (n - 9)
         }
     }

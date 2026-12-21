@@ -14,8 +14,8 @@ use embassy_stm32::gpio::{Level, Output, Pull, Speed};
 use embassy_stm32::interrupt::typelevel::{Handler, Interrupt, TIM4, USART1};
 use embassy_stm32::mode::Async;
 use embassy_stm32::rcc::{
-    Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv,
-    PllRDiv, PllSource, Sysclk,
+    Config as RccConfig, Hse, HseMode, LsConfig, Pll, PllMul, PllPDiv, PllPreDiv, PllQDiv, PllRDiv,
+    PllSource, Sysclk,
 };
 use embassy_stm32::rng::Rng;
 use embassy_stm32::rtc::{DateTime, DayOfWeek, Rtc};
@@ -42,10 +42,10 @@ mod font_zh;
 mod i2c_bitbang;
 mod icm20608;
 mod ir;
+mod ir_tx;
 mod jpeg;
 mod lcd;
 mod net;
-mod ir_tx;
 mod picture;
 mod power;
 mod pwm;
@@ -55,8 +55,8 @@ mod state;
 mod storage;
 mod ui;
 mod usb_app;
-mod usb_msc;
 mod usb_cdc;
+mod usb_msc;
 mod w25q128;
 mod wiced;
 
@@ -67,7 +67,7 @@ use ap3216c::Ap3216c;
 use config::NodeConfig;
 use i2c_bitbang::BitI2c;
 use icm20608::Icm20608;
-use lcd::{Lcd, COLOR_BLACK, COLOR_GREEN, COLOR_RED, COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH};
+use lcd::{COLOR_BLACK, COLOR_GREEN, COLOR_RED, COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH, Lcd};
 use power::standby_loop;
 use sd_card::SdCard;
 use state::*;
@@ -208,7 +208,13 @@ async fn main(sp: Spawner) {
     if let Ok(dt) = rtc_time.now() {
         defmt::info!(
             "RTC UTC: {=u16}-{=u8:02}-{=u8:02} {=u8:02}:{=u8:02}:{=u8:02} (set={})",
-            dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute(), dt.second(), need_set
+            dt.year(),
+            dt.month(),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+            dt.second(),
+            need_set
         );
     } else {
         defmt::warn!("RTC: read failed");
@@ -239,18 +245,40 @@ async fn main(sp: Spawner) {
     let mut imu = Icm20608::new();
     let id = imu.who_am_i(&mut i2c);
     let imu_ok = imu.init(&mut i2c);
-    defmt::info!("ICM20608 who_am_i = {=u8:#x}, init ok = {}", id.unwrap_or(0), imu_ok);
-    boot_item(&mut lcd, 1, "ICM20608", if imu_ok { "OK" } else { "ERR" }, if imu_ok { COLOR_GREEN } else { COLOR_RED });
+    defmt::info!(
+        "ICM20608 who_am_i = {=u8:#x}, init ok = {}",
+        id.unwrap_or(0),
+        imu_ok
+    );
+    boot_item(
+        &mut lcd,
+        1,
+        "ICM20608",
+        if imu_ok { "OK" } else { "ERR" },
+        if imu_ok { COLOR_GREEN } else { COLOR_RED },
+    );
 
     let mut aht = Aht10::new();
     let aht_ok = aht.init(&mut i2c);
     defmt::info!("AHT10 init ok={}", aht_ok);
-    boot_item(&mut lcd, 2, "AHT10", if aht_ok { "OK" } else { "ERR" }, if aht_ok { COLOR_GREEN } else { COLOR_YELLOW });
+    boot_item(
+        &mut lcd,
+        2,
+        "AHT10",
+        if aht_ok { "OK" } else { "ERR" },
+        if aht_ok { COLOR_GREEN } else { COLOR_YELLOW },
+    );
 
     let mut ap = Ap3216c::new();
     let ap_ok = ap.init(&mut i2c);
     defmt::info!("AP3216C init ok={}", ap_ok);
-    boot_item(&mut lcd, 3, "AP3216C", if ap_ok { "OK" } else { "ERR" }, if ap_ok { COLOR_GREEN } else { COLOR_YELLOW });
+    boot_item(
+        &mut lcd,
+        3,
+        "AP3216C",
+        if ap_ok { "OK" } else { "ERR" },
+        if ap_ok { COLOR_GREEN } else { COLOR_YELLOW },
+    );
 
     // ES8388 音频供电 (PA15 高有效) + 初始化 (与 AP3216C/ICM20608 共用 PC0/PC1)
     boot_item(&mut lcd, 4, "ES8388", "...", COLOR_YELLOW);
@@ -267,7 +295,13 @@ async fn main(sp: Spawner) {
     } else {
         defmt::warn!("ES8388 init failed (I2C no ack?)");
     }
-    boot_item(&mut lcd, 4, "ES8388", if es_ok { "OK" } else { "ERR" }, if es_ok { COLOR_GREEN } else { COLOR_RED });
+    boot_item(
+        &mut lcd,
+        4,
+        "ES8388",
+        if es_ok { "OK" } else { "ERR" },
+        if es_ok { COLOR_GREEN } else { COLOR_RED },
+    );
 
     // 红外接收: PB1 = TIM3_CH4 (AF2) 输入捕获, NEC 38kHz 解码
     let mut ir_pin = embassy_stm32::gpio::Flex::new(p.PB1);
@@ -286,7 +320,12 @@ async fn main(sp: Spawner) {
     let ts_cal1 = unsafe { core::ptr::read_volatile(0x1FFF_75A8 as *const u16) } as u32;
     let ts_cal2 = unsafe { core::ptr::read_volatile(0x1FFF_75CA as *const u16) } as u32;
     let vref_cal = unsafe { core::ptr::read_volatile(0x1FFF_75AA as *const u16) } as u32;
-    defmt::info!("ADC cal: vref_cal={} ts_cal1={} ts_cal2={}", vref_cal, ts_cal1, ts_cal2);
+    defmt::info!(
+        "ADC cal: vref_cal={} ts_cal1={} ts_cal2={}",
+        vref_cal,
+        ts_cal1,
+        ts_cal2
+    );
 
     // DAC1 CH1 -> PA4 (DAC_OUT1)
     let mut dac = DacChannel::new_blocking::<embassy_stm32::peripherals::DAC1, Ch1>(p.DAC1, p.PA4);
@@ -328,13 +367,16 @@ async fn main(sp: Spawner) {
 
     // W25Q128 QSPI Flash: PE10=CLK, PE11=CS, PE12-15=IO0-3
     boot_item(&mut lcd, 8, "W25Q128", "...", COLOR_YELLOW);
-    let qspi = w25q128::init_qspi(
-        p.QUADSPI, p.PE12, p.PE13, p.PE14, p.PE15, p.PE10, p.PE11,
-    );
+    let qspi = w25q128::init_qspi(p.QUADSPI, p.PE12, p.PE13, p.PE14, p.PE15, p.PE10, p.PE11);
     let mut flash = W25q128::new(qspi);
     let fid = flash.read_id();
     let flash_ok = fid == [0xEF, 0x40, 0x18];
-    defmt::info!("flash jedec: {=u8:#x} {=u8:#x} {=u8:#x}", fid[0], fid[1], fid[2]);
+    defmt::info!(
+        "flash jedec: {=u8:#x} {=u8:#x} {=u8:#x}",
+        fid[0],
+        fid[1],
+        fid[2]
+    );
     defmt::info!("font_zh probe (boot) -> ready={}", font_zh::probe());
     {
         let mut hdr_pre = [0u8; 8];
@@ -369,9 +411,25 @@ async fn main(sp: Spawner) {
         let mut fb = LineBuf::new();
         let _ = core::fmt::write(
             &mut fb,
-            format_args!("{:02X}{:02X}{:02X} {}", fid[0], fid[1], fid[2], if flash_rw_ok { "OK" } else { "RW!" }),
+            format_args!(
+                "{:02X}{:02X}{:02X} {}",
+                fid[0],
+                fid[1],
+                fid[2],
+                if flash_rw_ok { "OK" } else { "RW!" }
+            ),
         );
-        boot_item(&mut lcd, 8, "W25Q128", fb.as_str(), if flash_ok && flash_rw_ok { COLOR_GREEN } else { COLOR_YELLOW });
+        boot_item(
+            &mut lcd,
+            8,
+            "W25Q128",
+            fb.as_str(),
+            if flash_ok && flash_rw_ok {
+                COLOR_GREEN
+            } else {
+                COLOR_YELLOW
+            },
+        );
     }
 
     // TF/SD 卡 (SPI1: PA5=SCK, PA6=MISO, PA7=MOSI; PC3=CS)
@@ -468,11 +526,7 @@ async fn main(sp: Spawner) {
     ));
     let sdio_ok = match wiced::init_sdio(sdmmc).await {
         Ok((cccr, fbr)) => {
-            defmt::info!(
-                "AP6181 SDIO ready: CCCR={=u8:#x} FBR1={=u8:#x}",
-                cccr,
-                fbr
-            );
+            defmt::info!("AP6181 SDIO ready: CCCR={=u8:#x} FBR1={=u8:#x}", cccr, fbr);
             true
         }
         Err(e) => {
@@ -500,7 +554,12 @@ async fn main(sp: Spawner) {
             WIFI_MAC_VALID.store(true, Ordering::Relaxed);
             defmt::info!(
                 "AP6181 MAC: {=u8:#x}:{=u8:#x}:{=u8:#x}:{=u8:#x}:{=u8:#x}:{=u8:#x}",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5]
             );
         }
         boot_item(&mut lcd, 11, "WiFi AP6181", "OK", COLOR_GREEN);
@@ -517,7 +576,13 @@ async fn main(sp: Spawner) {
     let mut page: u8 = PAGE_IMU;
     lcd.fill_rect(0, 0, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
     draw_header(&mut lcd, page, &rtc_time);
-    draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+    draw_page(
+        &mut lcd,
+        page,
+        &info,
+        &node_cfg,
+        LED_ENABLED.load(Ordering::Relaxed),
+    );
     draw_footer(&mut lcd, page);
     defmt::info!("UI initial frame drawn");
 
@@ -546,15 +611,7 @@ async fn main(sp: Spawner) {
     sp.spawn(beep_task(beep).unwrap());
     sp.spawn(
         audio::audio_task(
-            p.SAI1,
-            p.PE2,
-            p.PE3,
-            p.PE4,
-            p.PE5,
-            p.PE6,
-            p.DMA2_CH1,
-            p.DMA2_CH2,
-            sd_mutex,
+            p.SAI1, p.PE2, p.PE3, p.PE4, p.PE5, p.PE6, p.DMA2_CH1, p.DMA2_CH2, sd_mutex,
         )
         .unwrap(),
     );
@@ -876,7 +933,10 @@ async fn main(sp: Spawner) {
                         let _ = audio::send(audio::AudioCmd::TogglePause);
                         defmt::info!("KEY1: audio pause toggle");
                     } else if info.sd_ok {
-                        if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                        if es8388::configure_playback(
+                            &mut i2c,
+                            AUDIO_VOLUME.load(Ordering::Relaxed),
+                        ) {
                             let t = audio::track();
                             let _ = audio::send(audio::AudioCmd::StartPlay(t));
                             defmt::info!("KEY1: audio play track={}", t);
@@ -930,16 +990,25 @@ async fn main(sp: Spawner) {
                     let seq = EE_TEST_SEQ.load(Ordering::Relaxed).wrapping_add(1);
                     EE_TEST_SEQ.store(seq, Ordering::Relaxed);
                     let mut sb = LineBuf::new();
-                    let _ = core::fmt::write(&mut sb, format_args!("PANDORA EEPROM {:02}", seq % 100));
+                    let _ =
+                        core::fmt::write(&mut sb, format_args!("PANDORA EEPROM {:02}", seq % 100));
                     match eeprom::write(&mut internal_flash, sb.as_bytes()) {
-                        Ok(len) => defmt::info!("KEY1: EEPROM write len={} text={}", len as u32, sb.as_str()),
+                        Ok(len) => defmt::info!(
+                            "KEY1: EEPROM write len={} text={}",
+                            len as u32,
+                            sb.as_str()
+                        ),
                         Err(()) => defmt::warn!("KEY1: EEPROM write failed"),
                     }
                     update_eeprom_dynamic(&mut lcd);
                 }
                 PAGE_DSP => {
                     let r = dsp::run_preset(dsp::preset());
-                    defmt::info!("KEY1: DSP run fft={}us peak_bin={}", r.fft_us, r.peaks[0].bin as u32);
+                    defmt::info!(
+                        "KEY1: DSP run fft={}us peak_bin={}",
+                        r.fft_us,
+                        r.peaks[0].bin as u32
+                    );
                     update_dsp_dynamic(&mut lcd);
                 }
                 _ => {}
@@ -1049,7 +1118,10 @@ async fn main(sp: Spawner) {
                     } else if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
                         defmt::warn!("WK_UP: play last ignored (audio busy)");
                     } else if info.sd_ok {
-                        if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                        if es8388::configure_playback(
+                            &mut i2c,
+                            AUDIO_VOLUME.load(Ordering::Relaxed),
+                        ) {
                             let _ = audio::send(audio::AudioCmd::StartPlayLastRecord);
                             defmt::info!("WK_UP: play last recording");
                         } else {
@@ -1089,7 +1161,11 @@ async fn main(sp: Spawner) {
                 PAGE_DSP => {
                     let next = (dsp::preset() + 1) % 3;
                     let r = dsp::run_preset(next);
-                    defmt::info!("WK_UP: DSP preset={} peak_bin={}", next as u32, r.peaks[0].bin as u32);
+                    defmt::info!(
+                        "WK_UP: DSP preset={} peak_bin={}",
+                        next as u32,
+                        r.peaks[0].bin as u32
+                    );
                     update_dsp_dynamic(&mut lcd);
                 }
                 _ => {}
@@ -1109,86 +1185,86 @@ async fn main(sp: Spawner) {
                 ev.repeat
             );
             if ev.repeat == 0 {
-            match ev.key {
-                162 => {
-                    // POWER: RGB 灯开关
-                    let now = !LED_ENABLED.load(Ordering::Relaxed);
-                    LED_ENABLED.store(now, Ordering::Relaxed);
-                    apply_rgb(
-                        &mut red,
-                        &mut green,
-                        &mut blue,
-                        now,
-                        LED_MODE.load(Ordering::Relaxed),
-                    );
-                    led_changed = true;
-                }
-                98 | 34 => {
-                    // UP / LEFT: 上一页
-                    let target = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
-                    request_page(&mut page, &mut page_changed, target);
-                }
-                168 | 194 => {
-                    // DOWN / RIGHT: 下一页
-                    let target = (page + 1) % PAGE_COUNT;
-                    request_page(&mut page, &mut page_changed, target);
-                }
-                224 => {
-                    // VOL-: 音量 -2 (约 -2dB)
-                    adjust_volume(&mut i2c, -2);
-                    footer_changed = true;
-                    if page == PAGE_PLAY {
-                        draw_play_volume(&mut lcd);
+                match ev.key {
+                    162 => {
+                        // POWER: RGB 灯开关
+                        let now = !LED_ENABLED.load(Ordering::Relaxed);
+                        LED_ENABLED.store(now, Ordering::Relaxed);
+                        apply_rgb(
+                            &mut red,
+                            &mut green,
+                            &mut blue,
+                            now,
+                            LED_MODE.load(Ordering::Relaxed),
+                        );
+                        led_changed = true;
                     }
-                }
-                144 => {
-                    // VOL+: 音量 +2 (约 +2dB)
-                    adjust_volume(&mut i2c, 2);
-                    footer_changed = true;
-                    if page == PAGE_PLAY {
-                        draw_play_volume(&mut lcd);
+                    98 | 34 => {
+                        // UP / LEFT: 上一页
+                        let target = if page == 0 { PAGE_COUNT - 1 } else { page - 1 };
+                        request_page(&mut page, &mut page_changed, target);
                     }
-                }
-                2 => {
-                    // PLAY: 仅在蜂鸣器页触发短响 120ms; 其他页回到 IMU 页
-                    if page == PAGE_BUZZ {
-                        if trigger_beep() {
-                            defmt::info!("BEEP: 120ms trigger (page 6 PLAY)");
+                    168 | 194 => {
+                        // DOWN / RIGHT: 下一页
+                        let target = (page + 1) % PAGE_COUNT;
+                        request_page(&mut page, &mut page_changed, target);
+                    }
+                    224 => {
+                        // VOL-: 音量 -2 (约 -2dB)
+                        adjust_volume(&mut i2c, -2);
+                        footer_changed = true;
+                        if page == PAGE_PLAY {
+                            draw_play_volume(&mut lcd);
                         }
-                    } else {
+                    }
+                    144 => {
+                        // VOL+: 音量 +2 (约 +2dB)
+                        adjust_volume(&mut i2c, 2);
+                        footer_changed = true;
+                        if page == PAGE_PLAY {
+                            draw_play_volume(&mut lcd);
+                        }
+                    }
+                    2 => {
+                        // PLAY: 仅在蜂鸣器页触发短响 120ms; 其他页回到 IMU 页
+                        if page == PAGE_BUZZ {
+                            if trigger_beep() {
+                                defmt::info!("BEEP: 120ms trigger (page 6 PLAY)");
+                            }
+                        } else {
+                            request_page(&mut page, &mut page_changed, PAGE_IMU);
+                        }
+                    }
+                    226 | 82 | 104 => {
+                        // ALIENTEK / DELETE / 1: 回 IMU 页
                         request_page(&mut page, &mut page_changed, PAGE_IMU);
                     }
+                    152 => {
+                        request_page(&mut page, &mut page_changed, PAGE_SYS);
+                    }
+                    176 => {
+                        request_page(&mut page, &mut page_changed, PAGE_NET);
+                    }
+                    48 => {
+                        request_page(&mut page, &mut page_changed, PAGE_DIAG);
+                    }
+                    24 => {
+                        request_page(&mut page, &mut page_changed, PAGE_IR);
+                    }
+                    122 => {
+                        // 6: 蜂鸣器页
+                        request_page(&mut page, &mut page_changed, PAGE_BUZZ);
+                    }
+                    16 => {
+                        // 7: 汉字显示页
+                        request_page(&mut page, &mut page_changed, PAGE_ZH);
+                    }
+                    56 => {
+                        // 8: 图片显示页
+                        request_page(&mut page, &mut page_changed, PAGE_IMG);
+                    }
+                    _ => {}
                 }
-                226 | 82 | 104 => {
-                    // ALIENTEK / DELETE / 1: 回 IMU 页
-                    request_page(&mut page, &mut page_changed, PAGE_IMU);
-                }
-                152 => {
-                    request_page(&mut page, &mut page_changed, PAGE_SYS);
-                }
-                176 => {
-                    request_page(&mut page, &mut page_changed, PAGE_NET);
-                }
-                48 => {
-                    request_page(&mut page, &mut page_changed, PAGE_DIAG);
-                }
-                24 => {
-                    request_page(&mut page, &mut page_changed, PAGE_IR);
-                }
-                122 => {
-                    // 6: 蜂鸣器页
-                    request_page(&mut page, &mut page_changed, PAGE_BUZZ);
-                }
-                16 => {
-                    // 7: 汉字显示页
-                    request_page(&mut page, &mut page_changed, PAGE_ZH);
-                }
-                56 => {
-                    // 8: 图片显示页
-                    request_page(&mut page, &mut page_changed, PAGE_IMG);
-                }
-                _ => {}
-            }
             }
         }
 
@@ -1201,7 +1277,13 @@ async fn main(sp: Spawner) {
             }
             defmt::info!("page -> {}/{}", page + 1, PAGE_COUNT);
             show_header_page(&mut lcd, page);
-            draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+            draw_page(
+                &mut lcd,
+                page,
+                &info,
+                &node_cfg,
+                LED_ENABLED.load(Ordering::Relaxed),
+            );
             draw_footer(&mut lcd, page);
             if page == PAGE_IMG {
                 img_load_needed = true;
@@ -1307,7 +1389,11 @@ async fn main(sp: Spawner) {
                         ),
                     );
                     let _ = net.send(lb.as_bytes());
-                    let unix = rtc_time.now().ok().map(|d| datetime_to_unix(&d)).unwrap_or(0);
+                    let unix = rtc_time
+                        .now()
+                        .ok()
+                        .map(|d| datetime_to_unix(&d))
+                        .unwrap_or(0);
                     let mut sb = LineBuf::new();
                     let _ = core::fmt::write(
                         &mut sb,
@@ -1316,7 +1402,11 @@ async fn main(sp: Spawner) {
                             unix,
                             page as u32 + 1,
                             AUDIO_VOLUME.load(Ordering::Relaxed) as u32,
-                            if LED_ENABLED.load(Ordering::Relaxed) { 1 } else { 0 },
+                            if LED_ENABLED.load(Ordering::Relaxed) {
+                                1
+                            } else {
+                                0
+                            },
                             audio::state() as u32,
                             audio::track() as u32 + 1,
                             audio::pos_frames(),
@@ -1378,67 +1468,67 @@ async fn main(sp: Spawner) {
 
         // IMU 读取/遥测保持约 100ms 周期 (主循环 50ms, 每 2 轮一次; 翻页时立即刷新)
         if tick % 2 == 0 || page_changed {
-        if let Some(d) = imu.read_all(&mut i2c) {
-            if page == PAGE_IMU {
-                if IMU_SCALED.load(Ordering::Relaxed) {
-                    let ax = d.accel_x as i32 * 1000 / 16384;
-                    let ay = d.accel_y as i32 * 1000 / 16384;
-                    let az = d.accel_z as i32 * 1000 / 16384;
-                    let gx = d.gyro_x as i32 * 2000 / 32768;
-                    let gy = d.gyro_y as i32 * 2000 / 32768;
-                    let gz = d.gyro_z as i32 * 2000 / 32768;
-                    show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7} mg", ax));
-                    show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7} mg", ay));
-                    show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7} mg", az));
-                    show_value(&mut lcd, VALUE_X, 118, format_args!("{:>6} dps", gx));
-                    show_value(&mut lcd, VALUE_X, 140, format_args!("{:>6} dps", gy));
-                    show_value(&mut lcd, VALUE_X, 162, format_args!("{:>6} dps", gz));
-                } else {
-                    show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7}", d.accel_x));
-                    show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7}", d.accel_y));
-                    show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7}", d.accel_z));
-                    show_value(&mut lcd, VALUE_X, 118, format_args!("{:>7}", d.gyro_x));
-                    show_value(&mut lcd, VALUE_X, 140, format_args!("{:>7}", d.gyro_y));
-                    show_value(&mut lcd, VALUE_X, 162, format_args!("{:>7}", d.gyro_z));
+            if let Some(d) = imu.read_all(&mut i2c) {
+                if page == PAGE_IMU {
+                    if IMU_SCALED.load(Ordering::Relaxed) {
+                        let ax = d.accel_x as i32 * 1000 / 16384;
+                        let ay = d.accel_y as i32 * 1000 / 16384;
+                        let az = d.accel_z as i32 * 1000 / 16384;
+                        let gx = d.gyro_x as i32 * 2000 / 32768;
+                        let gy = d.gyro_y as i32 * 2000 / 32768;
+                        let gz = d.gyro_z as i32 * 2000 / 32768;
+                        show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7} mg", ax));
+                        show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7} mg", ay));
+                        show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7} mg", az));
+                        show_value(&mut lcd, VALUE_X, 118, format_args!("{:>6} dps", gx));
+                        show_value(&mut lcd, VALUE_X, 140, format_args!("{:>6} dps", gy));
+                        show_value(&mut lcd, VALUE_X, 162, format_args!("{:>6} dps", gz));
+                    } else {
+                        show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7}", d.accel_x));
+                        show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7}", d.accel_y));
+                        show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7}", d.accel_z));
+                        show_value(&mut lcd, VALUE_X, 118, format_args!("{:>7}", d.gyro_x));
+                        show_value(&mut lcd, VALUE_X, 140, format_args!("{:>7}", d.gyro_y));
+                        show_value(&mut lcd, VALUE_X, 162, format_args!("{:>7}", d.gyro_z));
+                    }
+
+                    let t = d.temp_tenths_c();
+                    let (sign, at) = if t < 0 { ("-", -t) } else { (" ", t) };
+                    show_value(
+                        &mut lcd,
+                        VALUE_X,
+                        184,
+                        format_args!("{}{}.{} C", sign, at / 10, at % 10),
+                    );
                 }
 
                 let t = d.temp_tenths_c();
-                let (sign, at) = if t < 0 { ("-", -t) } else { (" ", t) };
-                show_value(
-                    &mut lcd,
-                    VALUE_X,
-                    184,
-                    format_args!("{}{}.{} C", sign, at / 10, at % 10),
-                );
-            }
-
-            let t = d.temp_tenths_c();
-            if IMU_TELEMETRY_ENABLED.load(Ordering::Relaxed) {
-                // 串口遥测帧: $IMU,ax,ay,az,gx,gy,gz,temp(0.1C)\r\n
-                let mut line = LineBuf::new();
-                let _ = core::fmt::write(
-                    &mut line,
-                    format_args!(
-                        "$IMU,{},{},{},{},{},{},{}\r\n",
-                        d.accel_x, d.accel_y, d.accel_z, d.gyro_x, d.gyro_y, d.gyro_z, t
-                    ),
-                );
-                if let Some(net) = net_stack.as_deref_mut() {
-                    let _ = net.send(line.as_bytes());
+                if IMU_TELEMETRY_ENABLED.load(Ordering::Relaxed) {
+                    // 串口遥测帧: $IMU,ax,ay,az,gx,gy,gz,temp(0.1C)\r\n
+                    let mut line = LineBuf::new();
+                    let _ = core::fmt::write(
+                        &mut line,
+                        format_args!(
+                            "$IMU,{},{},{},{},{},{},{}\r\n",
+                            d.accel_x, d.accel_y, d.accel_z, d.gyro_x, d.gyro_y, d.gyro_z, t
+                        ),
+                    );
+                    if let Some(net) = net_stack.as_deref_mut() {
+                        let _ = net.send(line.as_bytes());
+                    }
                 }
-            }
 
-            defmt::info!(
-                "imu ax={} ay={} az={} t={} gx={} gy={} gz={}",
-                d.accel_x,
-                d.accel_y,
-                d.accel_z,
-                t,
-                d.gyro_x,
-                d.gyro_y,
-                d.gyro_z
-            );
-        }
+                defmt::info!(
+                    "imu ax={} ay={} az={} t={} gx={} gy={} gz={}",
+                    d.accel_x,
+                    d.accel_y,
+                    d.accel_z,
+                    t,
+                    d.gyro_x,
+                    d.gyro_y,
+                    d.gyro_z
+                );
+            }
         }
         if let Some(net) = net_stack.as_deref_mut() {
             net.poll();
@@ -1594,7 +1684,13 @@ async fn main(sp: Spawner) {
                 } else if ast == audio::STATE_RECORDING {
                     let _ = audio::send(audio::AudioCmd::StopRecord);
                 }
-                refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                refresh_sd_ui(
+                    &mut lcd,
+                    page,
+                    &info,
+                    &node_cfg,
+                    LED_ENABLED.load(Ordering::Relaxed),
+                );
                 if page == PAGE_ZH {
                     draw_zh_page(&mut lcd);
                 }
@@ -1604,7 +1700,13 @@ async fn main(sp: Spawner) {
             }
             if inserted {
                 TZ_OFFSET_HOURS.store(node_cfg.tz_offset_hours as i32, Ordering::Relaxed);
-                refresh_sd_ui(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+                refresh_sd_ui(
+                    &mut lcd,
+                    page,
+                    &info,
+                    &node_cfg,
+                    LED_ENABLED.load(Ordering::Relaxed),
+                );
                 if page == PAGE_ZH {
                     draw_zh_page(&mut lcd);
                 }
@@ -1623,7 +1725,8 @@ async fn main(sp: Spawner) {
             || ast == audio::STATE_RECORDING;
         if activity || usb_active || audio_active {
             last_activity = Instant::now();
-        } else if last_activity.elapsed() >= Duration::from_secs(node_cfg.standby_sec.max(5) as u64) {
+        } else if last_activity.elapsed() >= Duration::from_secs(node_cfg.standby_sec.max(5) as u64)
+        {
             defmt::info!(
                 "STANDBY: idle {}s, backlight off, enter Stop2 (RTC 2s slow RGB)",
                 node_cfg.standby_sec
@@ -1636,7 +1739,13 @@ async fn main(sp: Spawner) {
             // 唤醒后刷新界面并丢弃唤醒瞬间的按键动作
             last_rtc_sec = 0xFF;
             draw_header(&mut lcd, page, &rtc_time);
-            draw_page(&mut lcd, page, &info, &node_cfg, LED_ENABLED.load(Ordering::Relaxed));
+            draw_page(
+                &mut lcd,
+                page,
+                &info,
+                &node_cfg,
+                LED_ENABLED.load(Ordering::Relaxed),
+            );
             draw_footer(&mut lcd, page);
             if page == PAGE_IMG {
                 img_load_needed = true;

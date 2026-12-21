@@ -6,9 +6,9 @@
 
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
+use embassy_stm32::Peri;
 use embassy_stm32::gpio::{Level, Output, Speed};
 use embassy_stm32::peripherals::PB0;
-use embassy_stm32::Peri;
 
 use crate::pwm;
 

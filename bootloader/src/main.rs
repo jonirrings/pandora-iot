@@ -16,7 +16,7 @@
 //!     0x04 END    payload 空 -> 校验 CRC/向量表后 ACK 并跳转应用
 //!   ACK=0x06, NAK=0x15
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{Ordering, compiler_fence};
 
 use cortex_m::peripheral::syst::SystClkSource;
 use embassy_stm32::flash::{Blocking as FlashBlocking, Flash};
@@ -209,7 +209,8 @@ fn handle_iap(uart: &mut Uart<'_, Blocking>, flash: &mut Flash<'_, FlashBlocking
                     send_ack(uart, false);
                     continue;
                 }
-                let size = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let size =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
                 let crc = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
                 if size == 0 || size > APP_MAX_SIZE {
                     defmt::error!("IAP: bad size {}", size as u32);
@@ -238,9 +239,11 @@ fn handle_iap(uart: &mut Uart<'_, Blocking>, flash: &mut Flash<'_, FlashBlocking
                     send_ack(uart, false);
                     continue;
                 }
-                let offset = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+                let offset =
+                    u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
                 let data = &payload[4..len];
-                if offset != written || offset >= total_size || offset + data.len() > total_size + 7 {
+                if offset != written || offset >= total_size || offset + data.len() > total_size + 7
+                {
                     send_ack(uart, false);
                     continue;
                 }

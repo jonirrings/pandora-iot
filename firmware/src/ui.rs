@@ -18,8 +18,8 @@ use crate::i2c_bitbang::BitI2c;
 use crate::ir;
 use crate::ir_tx;
 use crate::lcd::{
-    Lcd, COLOR_BLACK, COLOR_CYAN, COLOR_GREEN, COLOR_HEADER_BG, COLOR_MAGENTA, COLOR_RED,
-    COLOR_WHITE, COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH,
+    COLOR_BLACK, COLOR_CYAN, COLOR_GREEN, COLOR_HEADER_BG, COLOR_MAGENTA, COLOR_RED, COLOR_WHITE,
+    COLOR_YELLOW, LCD_HEIGHT, LCD_WIDTH, Lcd,
 };
 use crate::net;
 use crate::picture;
@@ -221,7 +221,13 @@ pub(crate) fn led_mode_name(mode: u8) -> &'static str {
     }
 }
 
-pub(crate) fn apply_rgb(red: &mut Output<'static>, green: &mut Output<'static>, blue: &mut Output<'static>, on: bool, mode: u8) {
+pub(crate) fn apply_rgb(
+    red: &mut Output<'static>,
+    green: &mut Output<'static>,
+    blue: &mut Output<'static>,
+    on: bool,
+    mode: u8,
+) {
     if !on {
         red.set_high();
         green.set_high();
@@ -259,20 +265,36 @@ pub(crate) fn draw_footer(lcd: &mut Lcd, page: u8) {
     match page {
         PAGE_IMU => {
             let on = IMU_TELEMETRY_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut k1, format_args!("K1:NET TELEM {}", if on { "ON" } else { "OFF" }));
+            let _ = core::fmt::write(
+                &mut k1,
+                format_args!("K1:NET TELEM {}", if on { "ON" } else { "OFF" }),
+            );
             k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
             let _ = core::fmt::write(
                 &mut wk,
-                format_args!("WK_UP:UNITS {}", if IMU_SCALED.load(Ordering::Relaxed) { "SCALED" } else { "RAW" }),
+                format_args!(
+                    "WK_UP:UNITS {}",
+                    if IMU_SCALED.load(Ordering::Relaxed) {
+                        "SCALED"
+                    } else {
+                        "RAW"
+                    }
+                ),
             );
         }
         PAGE_SYS => {
             let on = LED_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut k1, format_args!("K1:LED {}", if on { "ON" } else { "OFF" }));
+            let _ = core::fmt::write(
+                &mut k1,
+                format_args!("K1:LED {}", if on { "ON" } else { "OFF" }),
+            );
             k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
             let _ = core::fmt::write(
                 &mut wk,
-                format_args!("WK_UP:LED {}", led_mode_name(LED_MODE.load(Ordering::Relaxed))),
+                format_args!(
+                    "WK_UP:LED {}",
+                    led_mode_name(LED_MODE.load(Ordering::Relaxed))
+                ),
             );
         }
         PAGE_NET => {
@@ -290,14 +312,20 @@ pub(crate) fn draw_footer(lcd: &mut Lcd, page: u8) {
         }
         PAGE_DIAG => {
             let on = DAC_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut k1, format_args!("K1:DAC {}", if on { "ON" } else { "OFF" }));
+            let _ = core::fmt::write(
+                &mut k1,
+                format_args!("K1:DAC {}", if on { "ON" } else { "OFF" }),
+            );
             k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
             let _ = core::fmt::write(&mut wk, format_args!("WK_UP:DAC STEP+"));
         }
         PAGE_IR => {
             let _ = core::fmt::write(&mut k1, format_args!("K1:CLEAR STATS"));
             let hold = IR_HOLD.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:HOLD {}", if hold { "ON" } else { "OFF" }));
+            let _ = core::fmt::write(
+                &mut wk,
+                format_args!("WK_UP:HOLD {}", if hold { "ON" } else { "OFF" }),
+            );
             wk_col = if hold { COLOR_YELLOW } else { COLOR_GREEN };
         }
         PAGE_BUZZ => {
@@ -382,13 +410,7 @@ pub(crate) fn draw_imu_page_static(lcd: &mut Lcd, imu_ok: bool, sd_ok: bool) {
     show_tf_imu(lcd, sd_ok);
     const LABEL_X: u16 = 40;
     let labels: [&str; 7] = [
-        "Accel X:",
-        "Accel Y:",
-        "Accel Z:",
-        "Gyro  X:",
-        "Gyro  Y:",
-        "Gyro  Z:",
-        "Temp   :",
+        "Accel X:", "Accel Y:", "Accel Z:", "Gyro  X:", "Gyro  Y:", "Gyro  Z:", "Temp   :",
     ];
     for (i, label) in labels.iter().enumerate() {
         lcd.show_string(LABEL_X, 52 + i as u16 * 22, label, COLOR_CYAN, COLOR_BLACK);
@@ -421,7 +443,17 @@ pub(crate) fn draw_sys_page(lcd: &mut Lcd, info: &SysInfo, led_on: bool) {
                 if info.flash_rw_ok { "OK" } else { "RW!" }
             ),
         );
-        lcd.show_string(110, row_y(1), v.as_str(), if info.flash_rw_ok { COLOR_GREEN } else { COLOR_YELLOW }, COLOR_BLACK);
+        lcd.show_string(
+            110,
+            row_y(1),
+            v.as_str(),
+            if info.flash_rw_ok {
+                COLOR_GREEN
+            } else {
+                COLOR_YELLOW
+            },
+            COLOR_BLACK,
+        );
     } else {
         lcd.show_string(110, row_y(1), "not found", COLOR_RED, COLOR_BLACK);
     }
@@ -689,14 +721,14 @@ pub(crate) fn show_net_ntp(lcd: &mut Lcd, cfg: &NodeConfig) {
             a[i] = NET_NTP_ADDR[i].load(Ordering::Relaxed);
         }
         if NET_NTP_IS_V6.load(Ordering::Relaxed) {
-            let _ = core::fmt::write(&mut v, format_args!("{}{}", src, core::net::Ipv6Addr::from(a)));
+            let _ = core::fmt::write(
+                &mut v,
+                format_args!("{}{}", src, core::net::Ipv6Addr::from(a)),
+            );
         } else {
             let _ = core::fmt::write(
                 &mut v,
-                format_args!(
-                    "{}{}.{}.{}.{}",
-                    src, a[0], a[1], a[2], a[3]
-                ),
+                format_args!("{}{}.{}.{}.{}", src, a[0], a[1], a[2], a[3]),
             );
         }
         show_fit(lcd, 64, NET_ROW_Y[9], v.as_str(), 21, COLOR_YELLOW);
@@ -775,7 +807,13 @@ pub(crate) fn update_diag_dynamic(lcd: &mut Lcd) {
         for (i, val) in vals.iter().enumerate() {
             let mut b = LineBuf::new();
             let _ = core::fmt::write(&mut b, format_args!("{:>6}", val));
-            lcd.show_string(120, DIAG_ROW_Y[2 + i], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
+            lcd.show_string(
+                120,
+                DIAG_ROW_Y[2 + i],
+                b.as_str(),
+                COLOR_YELLOW,
+                COLOR_BLACK,
+            );
         }
     } else {
         for y in [DIAG_ROW_Y[2], DIAG_ROW_Y[3], DIAG_ROW_Y[4]] {
@@ -787,10 +825,7 @@ pub(crate) fn update_diag_dynamic(lcd: &mut Lcd) {
     let vr = ADC_VREF_RAW.load(Ordering::Relaxed);
     let vref_mv = (vr * 3300 + 2047) / 4095;
     let mut b = LineBuf::new();
-    let _ = core::fmt::write(
-        &mut b,
-        format_args!("{:>4} {}mV", vr, vref_mv),
-    );
+    let _ = core::fmt::write(&mut b, format_args!("{:>4} {}mV", vr, vref_mv));
     lcd.show_string(120, DIAG_ROW_Y[5], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
 
     // 内部温度传感器通道原始值与电压
@@ -813,12 +848,18 @@ pub(crate) fn update_diag_dynamic(lcd: &mut Lcd) {
 
     // TIM4 1Hz 中断计数
     let mut b = LineBuf::new();
-    let _ = core::fmt::write(&mut b, format_args!("{}", TIM4_TICKS.load(Ordering::Relaxed)));
+    let _ = core::fmt::write(
+        &mut b,
+        format_args!("{}", TIM4_TICKS.load(Ordering::Relaxed)),
+    );
     lcd.show_string(120, DIAG_ROW_Y[8], b.as_str(), COLOR_GREEN, COLOR_BLACK);
 
     // RNG
     let mut b = LineBuf::new();
-    let _ = core::fmt::write(&mut b, format_args!("{:08X}", RNG_LAST.load(Ordering::Relaxed)));
+    let _ = core::fmt::write(
+        &mut b,
+        format_args!("{:08X}", RNG_LAST.load(Ordering::Relaxed)),
+    );
     lcd.show_string(120, DIAG_ROW_Y[9], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
 }
 
@@ -866,7 +907,10 @@ pub(crate) fn update_ir_dynamic(lcd: &mut Lcd) {
     lcd.show_string(120, IR_ROW_Y[2], b.as_str(), COLOR_GREEN, COLOR_BLACK);
 
     let mut b = LineBuf::new();
-    let _ = core::fmt::write(&mut b, format_args!("0x{:02X} ({})", st.nec_cmd, st.nec_cmd));
+    let _ = core::fmt::write(
+        &mut b,
+        format_args!("0x{:02X} ({})", st.nec_cmd, st.nec_cmd),
+    );
     lcd.show_string(120, IR_ROW_Y[3], b.as_str(), COLOR_YELLOW, COLOR_BLACK);
 
     lcd.show_string(120, IR_ROW_Y[4], st.symbol, COLOR_GREEN, COLOR_BLACK);
@@ -907,7 +951,11 @@ const ZH_ROW_Y: [u16; 8] = [28, 50, 72, 94, 116, 138, 160, 182];
 pub(crate) fn draw_zh_page(lcd: &mut Lcd) {
     let style = ZH_STYLE.load(Ordering::Relaxed);
     let sample = ZH_SAMPLE.load(Ordering::Relaxed) & 1;
-    let c1 = if style == 0 { COLOR_YELLOW } else { COLOR_MAGENTA };
+    let c1 = if style == 0 {
+        COLOR_YELLOW
+    } else {
+        COLOR_MAGENTA
+    };
     let c2 = if style == 0 { COLOR_CYAN } else { COLOR_GREEN };
     lcd.show_string(8, ZH_ROW_Y[0], "Chinese Font Demo", c1, COLOR_BLACK);
     lcd.show_string(8, ZH_ROW_Y[1], "UTF-8 Unicode 16x16", c2, COLOR_BLACK);
@@ -919,9 +967,21 @@ pub(crate) fn draw_zh_page(lcd: &mut Lcd) {
     lcd.show_string(8, ZH_ROW_Y[2], font_txt, font_col, COLOR_BLACK);
     if sample == 0 {
         lcd.show_string(8, ZH_ROW_Y[3], "正点原子 潘多拉", COLOR_GREEN, COLOR_BLACK);
-        lcd.show_string(8, ZH_ROW_Y[4], "STM32L475VE 开发板", COLOR_WHITE, COLOR_BLACK);
+        lcd.show_string(
+            8,
+            ZH_ROW_Y[4],
+            "STM32L475VE 开发板",
+            COLOR_WHITE,
+            COLOR_BLACK,
+        );
         lcd.show_string(8, ZH_ROW_Y[5], "你好，世界！", COLOR_MAGENTA, COLOR_BLACK);
-        lcd.show_string(8, ZH_ROW_Y[6], "汉字显示测试 16x16", COLOR_CYAN, COLOR_BLACK);
+        lcd.show_string(
+            8,
+            ZH_ROW_Y[6],
+            "汉字显示测试 16x16",
+            COLOR_CYAN,
+            COLOR_BLACK,
+        );
     } else {
         lcd.show_string(8, ZH_ROW_Y[3], "嵌入式系统开发", COLOR_GREEN, COLOR_BLACK);
         lcd.show_string(8, ZH_ROW_Y[4], "潘多拉物联网节点", COLOR_WHITE, COLOR_BLACK);
@@ -931,7 +991,11 @@ pub(crate) fn draw_zh_page(lcd: &mut Lcd) {
     lcd.show_string(
         8,
         ZH_ROW_Y[7],
-        if style == 0 { "Style: Default" } else { "Style: Highlight" },
+        if style == 0 {
+            "Style: Default"
+        } else {
+            "Style: Highlight"
+        },
         COLOR_YELLOW,
         COLOR_BLACK,
     );
@@ -971,7 +1035,12 @@ pub(crate) fn draw_play_dynamic(lcd: &mut Lcd) {
     if track < audio::TRACK_COUNT {
         let _ = core::fmt::write(
             &mut nb,
-            format_args!("{} {}/{}", audio::TRACK_NAMES[track], track + 1, track_total.max(1)),
+            format_args!(
+                "{} {}/{}",
+                audio::TRACK_NAMES[track],
+                track + 1,
+                track_total.max(1)
+            ),
         );
     } else {
         let _ = core::fmt::write(
@@ -1020,7 +1089,10 @@ pub(crate) fn draw_rec_dynamic(lcd: &mut Lcd) {
     lcd.fill_rect(72, 52, 232, 67, COLOR_BLACK);
     if state == audio::STATE_ERROR {
         let mut eb = LineBuf::new();
-        let _ = core::fmt::write(&mut eb, format_args!("{} (code {})", st_txt, audio::last_error()));
+        let _ = core::fmt::write(
+            &mut eb,
+            format_args!("{} (code {})", st_txt, audio::last_error()),
+        );
         lcd.show_string(72, 52, eb.as_str(), st_col, COLOR_BLACK);
     } else {
         lcd.show_string(72, 52, st_txt, st_col, COLOR_BLACK);
@@ -1078,8 +1150,19 @@ pub(crate) fn draw_pwm_page(lcd: &mut Lcd) {
 pub(crate) fn update_pwm_dynamic(lcd: &mut Lcd) {
     let en = pwm::enabled();
     let sw = pwm::sweeping();
-    show_dyn(lcd, 96, if en { "RUN" } else { "STOP" }, if en { COLOR_GREEN } else { COLOR_YELLOW });
-    let mode = if sw { "AUTO SWEEP" } else if en { "MANUAL DUTY" } else { "OFF" };
+    show_dyn(
+        lcd,
+        96,
+        if en { "RUN" } else { "STOP" },
+        if en { COLOR_GREEN } else { COLOR_YELLOW },
+    );
+    let mode = if sw {
+        "AUTO SWEEP"
+    } else if en {
+        "MANUAL DUTY"
+    } else {
+        "OFF"
+    };
     show_dyn(lcd, 118, mode, if sw { COLOR_GREEN } else { COLOR_YELLOW });
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(&mut lb, format_args!("{:>4}/1000", pwm::ch1()));
@@ -1090,7 +1173,11 @@ pub(crate) fn update_pwm_dynamic(lcd: &mut Lcd) {
     let (mtxt, mcol) = if !en {
         ("STOPPED", COLOR_YELLOW)
     } else if sw {
-        if pwm::ch1() > 0 { ("SWEEP FWD", COLOR_GREEN) } else { ("SWEEP REV", COLOR_GREEN) }
+        if pwm::ch1() > 0 {
+            ("SWEEP FWD", COLOR_GREEN)
+        } else {
+            ("SWEEP REV", COLOR_GREEN)
+        }
     } else if pwm::ch1() > 0 {
         ("FWD", COLOR_GREEN)
     } else if pwm::ch2() > 0 {
@@ -1131,7 +1218,12 @@ pub(crate) fn update_dma_dynamic(lcd: &mut Lcd) {
         let _ = core::fmt::write(&mut lb, format_args!("{} us", dma_test::last_us()));
         show_dyn(lcd, 140, lb.as_str(), COLOR_WHITE);
         let ok = dma_test::last_ok();
-        show_dyn(lcd, 162, if ok { "PASS" } else { "FAIL" }, if ok { COLOR_GREEN } else { COLOR_RED });
+        show_dyn(
+            lcd,
+            162,
+            if ok { "PASS" } else { "FAIL" },
+            if ok { COLOR_GREEN } else { COLOR_RED },
+        );
     }
 }
 
@@ -1169,7 +1261,10 @@ pub(crate) fn update_irtx_dynamic(lcd: &mut Lcd) {
         let _ = core::fmt::write(&mut lb, format_args!("{} {}", st.key, st.symbol));
         show_dyn(lcd, 140, lb.as_str(), COLOR_GREEN);
         let mut lb = LineBuf::new();
-        let _ = core::fmt::write(&mut lb, format_args!("0x{:02X} rep={}", st.nec_cmd, st.repeat));
+        let _ = core::fmt::write(
+            &mut lb,
+            format_args!("0x{:02X} rep={}", st.nec_cmd, st.repeat),
+        );
         show_dyn(lcd, 162, lb.as_str(), COLOR_YELLOW);
         let mut lb = LineBuf::new();
         let _ = core::fmt::write(&mut lb, format_args!("0x{:02X}", st.addr));
@@ -1245,27 +1340,56 @@ pub(crate) fn update_dsp_dynamic(lcd: &mut Lcd) {
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(
         &mut lb,
-        format_args!("b{} {}Hz {}", dsp::peak_bin(), dsp::peak_hz(), dsp::peak_mag()),
+        format_args!(
+            "b{} {}Hz {}",
+            dsp::peak_bin(),
+            dsp::peak_hz(),
+            dsp::peak_mag()
+        ),
     );
     show_dyn(lcd, 118, lb.as_str(), COLOR_YELLOW);
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(
         &mut lb,
-        format_args!("b{} {}Hz {}", dsp::peak2_bin(), dsp::peak2_hz(), dsp::peak2_mag()),
+        format_args!(
+            "b{} {}Hz {}",
+            dsp::peak2_bin(),
+            dsp::peak2_hz(),
+            dsp::peak2_mag()
+        ),
     );
     show_dyn(lcd, 140, lb.as_str(), COLOR_YELLOW);
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(
         &mut lb,
-        format_args!("b{} {}Hz {}", dsp::peak3_bin(), dsp::peak3_hz(), dsp::peak3_mag()),
+        format_args!(
+            "b{} {}Hz {}",
+            dsp::peak3_bin(),
+            dsp::peak3_hz(),
+            dsp::peak3_mag()
+        ),
     );
     show_dyn(lcd, 162, lb.as_str(), COLOR_YELLOW);
     let mut lb = LineBuf::new();
     let _ = core::fmt::write(
         &mut lb,
-        format_args!("dc={} alt={} ok={}", dsp::fir_dc(), dsp::fir_alt(), if dsp::fir_ok() { 1 } else { 0 }),
+        format_args!(
+            "dc={} alt={} ok={}",
+            dsp::fir_dc(),
+            dsp::fir_alt(),
+            if dsp::fir_ok() { 1 } else { 0 }
+        ),
     );
-    show_dyn(lcd, 184, lb.as_str(), if dsp::fir_ok() { COLOR_GREEN } else { COLOR_RED });
+    show_dyn(
+        lcd,
+        184,
+        lb.as_str(),
+        if dsp::fir_ok() {
+            COLOR_GREEN
+        } else {
+            COLOR_RED
+        },
+    );
 }
 
 pub(crate) fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
@@ -1291,7 +1415,13 @@ pub(crate) fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfi
     }
 }
 
-pub(crate) fn refresh_sd_ui(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
+pub(crate) fn refresh_sd_ui(
+    lcd: &mut Lcd,
+    page: u8,
+    info: &SysInfo,
+    cfg: &NodeConfig,
+    led_on: bool,
+) {
     match page {
         PAGE_IMU => show_tf_imu(lcd, info.sd_ok),
         PAGE_SYS => draw_page(lcd, PAGE_SYS, info, cfg, led_on),
@@ -1323,4 +1453,3 @@ pub(crate) async fn show_image_page(
     }
     ok
 }
-

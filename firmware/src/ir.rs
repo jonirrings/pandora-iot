@@ -10,13 +10,13 @@ use core::cell::RefCell;
 
 use embassy_stm32::interrupt::typelevel::{Handler, Interrupt, TIM3};
 use embassy_stm32::pac::gpio::vals::Idr;
+use embassy_stm32::time::Hertz;
+use embassy_stm32::timer::Channel;
 use embassy_stm32::timer::low_level::{
     CountingMode, FilterValue, InputCaptureMode, InputTISelection, Timer,
 };
-use embassy_stm32::timer::Channel;
-use embassy_stm32::time::Hertz;
-use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::blocking_mutex::Mutex;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 
 #[derive(Clone, Copy)]
 pub struct IrEvent {
@@ -336,4 +336,3 @@ impl Handler<TIM3> for IrHandler {
 embassy_stm32::bind_interrupts!(pub struct IrIrqs {
     TIM3 => IrHandler;
 });
-

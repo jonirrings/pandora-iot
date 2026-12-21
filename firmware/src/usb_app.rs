@@ -3,9 +3,9 @@
 //! USB OTG FS 复合设备 (MSC TF 卡 + CDC ACM 命令行) 的初始化与任务。
 
 use embassy_executor::InterruptExecutor;
+use embassy_stm32::Peri;
 use embassy_stm32::interrupt::Priority;
 use embassy_stm32::interrupt::typelevel::{Handler, Interrupt, TIM7};
-use embassy_stm32::Peri;
 use embassy_stm32::peripherals::{PA11, PA12, USB_OTG_FS};
 use embassy_usb::class::cdc_acm;
 use static_cell::StaticCell;
@@ -89,7 +89,12 @@ pub(crate) fn start(
     let msos_desc = USB_MSOS_DESC_BUF.init([0u8; 32]);
     let control_buf = USB_CONTROL_BUF.init([0u8; 64]);
     let mut builder = embassy_usb::Builder::new(
-        usb_driver, usb_cfg, cfg_desc, bos_desc, msos_desc, control_buf,
+        usb_driver,
+        usb_cfg,
+        cfg_desc,
+        bos_desc,
+        msos_desc,
+        control_buf,
     );
     let ctrl = USB_MSC_CTRL.init(usb_msc::Control);
     let (usb_ep_out, usb_ep_in) = usb_msc::new_class(&mut builder, ctrl);
