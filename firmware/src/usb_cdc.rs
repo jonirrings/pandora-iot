@@ -50,6 +50,21 @@ pub fn poll_byte() -> Option<u8> {
     Some(b)
 }
 
+/// 发送原始字节到 USB CDC (用于命令行回显等短数据，不追加 CRLF)
+pub fn send_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut msg = TxMsg {
+        len: 0,
+        data: [0u8; TX_MSG_MAX],
+    };
+    let n = bytes.len().min(TX_MSG_MAX);
+    msg.data[..n].copy_from_slice(&bytes[..n]);
+    msg.len = n as u8;
+    let _ = TX_CH.try_send(msg);
+}
+
 pub fn send_line(s: &str) {
     let mut msg = TxMsg {
         len: 0,

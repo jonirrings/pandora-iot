@@ -32,7 +32,7 @@
 | 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
 | 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
 | 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，10 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
-| 11 | USMART 调试组件 | ✅ | USART1 115200 + USB CDC ACM 共用文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)；新增 FAT32 命令 `ls`/`stat`/`rm`/`rmdir`/`df` (解析目录、删除文件/空目录、FSInfo 空闲簇统计)；解析执行拆分到 `shell.rs` |
+| 11 | USMART 调试组件 | ✅ | USART1 115200 + USB CDC ACM 共用文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)；输入字符回显到来源通道并支持退格编辑；新增 FAT32 命令 `ls`/`stat`/`rm`/`rmdir`/`df` (解析目录、删除文件/空目录、FSInfo 空闲簇统计)；解析执行拆分到 `shell.rs` |
 | 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
 | 13 | 硬件随机数 | ✅ | RNG 生成 TCP 随机种子 |
 | 14 | 待机唤醒 | ✅ | STOP2 实现（非硬件 Standby），RTC 2s 慢闪 RGB；KEY/WK_UP/IR POWER 唤醒 |
@@ -72,7 +72,7 @@
 - 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作内存放未使用的 32KB SRAM2，主机端与 PIL 解码平均误差约 2–4/255
 - 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲与 PCM 转换缓冲复用 SRAM2 0x10004100..0x10008000；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
 - 界面：新增页面使用英文标签；顶部页码右对齐适配两位数；页脚两行 (`K1` / `WK_UP`)；内容区 y24..205
-- USMART 命令行：USART1 中断接收环形缓冲 (256B) + USB CDC ACM 通道缓冲；命令在 `shell.rs` 解析执行，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示及 FAT32 `ls/stat/rm/rmdir/df`；USART1 RX=PA10 上拉
+- USMART 命令行：USART1 中断接收环形缓冲 (256B) + USB CDC ACM 通道缓冲；命令在 `shell.rs` 解析执行，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示及 FAT32 `ls/stat/rm/rmdir/df`；输入字节实时回显到来源通道（UART1 或 CDC），支持退格 `0x08/0x7F` 擦除与 CR/LF 换行；USART1 RX=PA10 上拉
 - 遥测网络化：`$IMU`/`$ENV`/`$SYS`/`$BOOT`/`$LOG` 仅经 TCP 发送；UART1 仅保留调试/USMART 交互，USB CDC ACM 提供命令行串口
 - 代码结构：`main.rs` 拆分出 `state.rs` / `power.rs` / `ui.rs` / `storage.rs` / `shell.rs` / `usb_app.rs` / `usb_cdc.rs`，`main.rs` 由约 3800 行降至约 1450 行
 - 依赖更新：桌面端 `gpui-kit` 1.0.0 → 1.1.0 (及同源 gpui-base/component/fast 1.1.0/0.1.24、tokio 1.55 等锁文件更新) 构建通过；固件 `embassy-stm32 0.6.0` 为最新版，`embassy-usb 0.7.0`/`embassy-sync 0.9.0` 与当前 embassy-stm32 0.6 依赖体系不兼容，暂不跨大版本升级

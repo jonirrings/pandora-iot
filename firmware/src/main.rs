@@ -583,6 +583,7 @@ async fn main(sp: Spawner) {
     let mut img_load_needed = false;
     let mut cmd_buf = [0u8; 96];
     let mut cmd_len = 0usize;
+    let mut last_was_cr = false;
     loop {
         // 喂独立看门狗
         iwdg.pet();
@@ -627,41 +628,63 @@ async fn main(sp: Spawner) {
         let mut led_changed = false;
         let mut footer_changed = false;
 
-        // USMART 风格串口命令行 (USART1 RX/TX 115200，ISR 环形缓冲，回车执行)
+        // USMART 风格串口命令行 (USART1 RX/TX 115200 + USB CDC ACM，中断/环形缓冲，回车执行)
         for _ in 0..64 {
-            let next_byte = console::poll_byte().or_else(usb_cdc::poll_byte);
-            if let Some(b) = next_byte {
-                    if b == b'\r' || b == b'\n' {
-                        if cmd_len > 0 {
-                            let line = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
-                            defmt::info!("USMART: {}", line);
-                            let mut ctx = shell::ShellCtx {
-                                uart: &mut uart,
-                                i2c: &mut i2c,
-                                dac: &mut dac,
-                                red: &mut red,
-                                green: &mut green,
-                                blue: &mut blue,
-                                lcd: &mut lcd,
-                                sd_mutex,
-                                net_stack: &mut net_stack,
-                                info: &mut info,
-                                page: &mut page,
-                                page_changed: &mut page_changed,
-                                footer_changed: &mut footer_changed,
-                                led_changed: &mut led_changed,
-                            };
-                            shell::execute(&mut ctx, line).await;
-                            cmd_len = 0;
-                        }
-                    } else if b == 8 || b == 127 {
-                        if cmd_len > 0 {
-                            cmd_len -= 1;
-                        }
-                    } else if cmd_len < cmd_buf.len() {
+            let next_byte = if let Some(b) = console::poll_byte() {
+                Some((b, false))
+            } else if let Some(b) = usb_cdc::poll_byte() {
+                Some((b, true))
+            } else {
+                None
+            };
+            if let Some((b, from_usb)) = next_byte {
+                if b == b'\r' || b == b'\n' {
+                    if b == b'\n' && last_was_cr {
+                        last_was_cr = false;
+                        continue;
+                    }
+                    last_was_cr = b == b'\r';
+                    shell::echo_bytes(&mut uart, from_usb, b"\r\n");
+                    if cmd_len > 0 {
+                        let line = core::str::from_utf8(&cmd_buf[..cmd_len]).unwrap_or("");
+                        defmt::info!("USMART: {}", line);
+                        let mut ctx = shell::ShellCtx {
+                            uart: &mut uart,
+                            i2c: &mut i2c,
+                            dac: &mut dac,
+                            red: &mut red,
+                            green: &mut green,
+                            blue: &mut blue,
+                            lcd: &mut lcd,
+                            sd_mutex,
+                            net_stack: &mut net_stack,
+                            info: &mut info,
+                            page: &mut page,
+                            page_changed: &mut page_changed,
+                            footer_changed: &mut footer_changed,
+                            led_changed: &mut led_changed,
+                            from_usb,
+                        };
+                        shell::execute(&mut ctx, line).await;
+                        cmd_len = 0;
+                    }
+                } else if b == 8 || b == 127 {
+                    last_was_cr = false;
+                    if cmd_len > 0 {
+                        cmd_len -= 1;
+                        shell::echo_bytes(&mut uart, from_usb, b"\x08 \x08");
+                    }
+                } else if (0x20..=0x7e).contains(&b) {
+                    last_was_cr = false;
+                    if cmd_len < cmd_buf.len() {
                         cmd_buf[cmd_len] = b;
                         cmd_len += 1;
+                        let echo = [b];
+                        shell::echo_bytes(&mut uart, from_usb, &echo);
                     }
+                } else {
+                    last_was_cr = false;
+                }
             } else {
                 break;
             }
