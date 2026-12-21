@@ -119,10 +119,16 @@
 仓库根目录直接执行 `cargo build` 默认只构建桌面端：
 
 ```bash
-cargo build                 # 桌面端 debug
+cargo build                              # 桌面端 debug (line-tables-only，保留回溯行号，约 340 MB)
 cargo build -p pandora-desktop
+cargo build -p pandora-desktop --release # 桌面端 release (LTO + strip symbols，约 26 MB)
 DISPLAY=:0 ./target/debug/pandora-desktop
+# 或运行 release
+DISPLAY=:0 ./target/release/pandora-desktop
 ```
+
+- `[profile.dev]` 使用 `opt-level = 2` + `debug = "line-tables-only"`：相对完整 DWARF debug 大幅缩小二进制，同时保留崩溃回溯的源码行号；需要完整调试信息时可临时用 `CARGO_PROFILE_DEV_DEBUG=2 cargo build -p pandora-desktop`。
+- `[profile.release]` 使用 `opt-level = 3` + LTO + `codegen-units = 1`；`[profile.release.package.pandora-desktop]` 额外 `strip = "symbols"` 以减小桌面端分发体积（约 31 MB → 26 MB）。固件与 bootloader 保留符号表，确保 probe-rs / defmt RTT 正常使用。
 
 固件通过根目录 alias 构建/烧录（目标 `thumbv7em-none-eabihf` 与 probe-rs runner 在根 `.cargo/config.toml` 配置）：
 

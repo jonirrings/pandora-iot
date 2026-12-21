@@ -13,7 +13,7 @@
 - 官方 1–36 例程：**35 个完成，0 个部分完成，0 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 375 KB`、`data ≈ 1.5 KB`、`bss ≈ 83 KB`（应用 Flash 分区 446 KB + 2 KB EEPROM 保留页 / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 379 KB`、`data ≈ 1.5 KB`、`bss ≈ 83 KB`（应用 Flash 分区 446 KB + 2 KB EEPROM 保留页 / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -103,8 +103,8 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 446KB（当前约 375KB），末尾 2KB 页 `0x0807F800` 保留给实验 24 内部 Flash EEPROM（Bootloader APP_MAX_SIZE=446KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
-- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 375 KB/446 KB，主 SRAM 剩余约 11 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 446KB（当前约 379KB），末尾 2KB 页 `0x0807F800` 保留给实验 24 内部 Flash EEPROM（Bootloader APP_MAX_SIZE=446KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
+- Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 379 KB/446 KB，主 SRAM 剩余约 11 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

@@ -6,6 +6,8 @@ default-members = ["desktop"]
 
 [profile.dev]
 opt-level = 2
+# Debug 构建保留行号信息用于回溯，但不嵌入完整 DWARF，避免桌面端二进制膨胀到 GB 级
+debug = "line-tables-only"
 
 [patch.crates-io]
 # Local patch: allow batched multi-packet Bulk IN writes for faster USB MSC reads
@@ -15,3 +17,7 @@ embassy-usb-synopsys-otg = { path = "vendor/embassy-usb-synopsys-otg" }
 opt-level = 3
 lto = true
 codegen-units = 1
+
+# 桌面端 release 去除符号表以减小分发体积；固件/bootloader 保留符号用于 probe-rs/defmt RTT
+[profile.release.package.pandora-desktop]
+strip = "symbols"
