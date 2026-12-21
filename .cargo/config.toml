@@ -2,6 +2,8 @@
 # 固件构建/烧录 (在仓库根目录执行)
 fw = "build -p pandora-firmware --target thumbv7em-none-eabihf"
 fw-run = "run -p pandora-firmware --target thumbv7em-none-eabihf"
+bl = "build -p pandora-bootloader --target thumbv7em-none-eabihf"
+bl-run = "run -p pandora-bootloader --target thumbv7em-none-eabihf"
 
 [target.thumbv7em-none-eabihf]
 runner = "probe-rs run --chip STM32L475VE"

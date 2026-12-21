@@ -7,7 +7,7 @@ default-run = "pandora-firmware"
 
 [dependencies]
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
-cortex-m-rt = "0.7"
+cortex-m-rt = { version = "0.7", features = ["set-vtor", "set-sp"] }
 embassy-stm32 = { version = "0.6.0", features = ["defmt", "time", "time-driver-tim2", "stm32l475ve", "unstable-pac", "exti"] }
 embassy-executor = { version = "0.10.0", features = ["platform-cortex-m", "executor-thread", "executor-interrupt"] }
 embassy-time = "0.5.2"

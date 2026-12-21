@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["firmware", "desktop"]
+members = ["bootloader", "firmware", "desktop"]
 # 根目录直接 `cargo build` 默认构建桌面端；固件用 `cargo fw` / `cargo fw-run`
 default-members = ["desktop"]
 

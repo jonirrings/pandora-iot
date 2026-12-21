@@ -10,7 +10,7 @@
 
 ## 总体进度
 
-- 官方 1–36 例程：**22 个完成，1 个部分完成，12 个未开始，1 个跳过**
+- 官方 1–36 例程：**23 个完成，1 个部分完成，11 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
 - 最近验证的 release 固件占用：`text ≈ 268 KB`、`bss ≈ 70.6 KB`（Flash 512 KB / RAM 96 KB）
@@ -55,7 +55,7 @@
 | 31 | 录音机 | ⬜ | 计划 ES8388 录音保存 WAV |
 | 32 | FPU 实验 | ✅ | `thumbv7em-none-eabihf` 已启用硬件 FPU（无单独演示） |
 | 33 | DSP 实验 | ⬜ | 计划 FFT/FIR，可结合 ICM20608 数据 |
-| 34 | 串口 IAP | ⬜ | 计划 USART1 Bootloader + 固件升级 |
+| 34 | 串口 IAP | ✅ | Bootloader @0x08000000 (64KB) + 应用 @0x08010000 (448KB)；USART1 115200 帧协议 (CRC16/CRC32)，`scripts/iap_flash.py` 升级；已实测串口升级并跳转 |
 | 35 | USB 读卡器 (Slave) | ✅ | USB OTG FS MSC 暴露 TF 卡；CMD18/CMD25 + 批量 Bulk IN 256B；release 实测约读 690 KB/s、写 360 KB/s、挂载约 4s |
 | 36 | USB 虚拟串口 (Slave) | ⬜ | 计划 USB CDC ACM |
 
@@ -76,32 +76,28 @@
 
 ### 优先级 1
 
-1. **串口 IAP（实验 34）**
-   - 设计 Bootloader/应用分区与跳转
-   - USART1 传输协议、CRC 校验、升级失败保护
-   - 目标：脱离 ST-Link 升级固件
-2. **汉字/图片显示（实验 28/29）**
+1. **汉字/图片显示（实验 28/29）**
    - 从 TF/FAT32 读取 GBK/点阵字库或 Unicode 字库
    - BMP/JPEG 解码并显示到 ST7789
    - 注意 SPI LCD 刷屏耗时与内存占用
 
 ### 优先级 2
 
-3. **ES8388 音乐播放/录音（实验 30/31）**
+2. **ES8388 音乐播放/录音（实验 30/31）**
    - I2C 配置 ES8388 + I2S 音频链路
    - WAV 解析、TF 卡流式播放与录音保存
-4. **USB CDC 虚拟串口（实验 36）**
+3. **USB CDC 虚拟串口（实验 36）**
    - 与现有 MSC 组合时需评估端点/FIFO/IAD 和单接口限制
    - 可用于遥测、命令行与 USMART 类调试
 
 ### 优先级 3
 
-5. PWM 输出（实验 9）、NEC 红外发送（实验 22）
-6. DMA 实验（实验 17，避开 DMA2_CH4）
-7. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
-8. 内部 Flash 模拟 EEPROM（实验 24）
-9. FATFS 写文件（实验 27 剩余部分）
-10. USMART 调试组件（实验 11）
+4. PWM 输出（实验 9）、NEC 红外发送（实验 22）
+5. DMA 实验（实验 17，避开 DMA2_CH4）
+6. DSP 实验（实验 33，可基于 IMU 数据做 FFT/滤波）
+7. 内部 Flash 模拟 EEPROM（实验 24）
+8. FATFS 写文件（实验 27 剩余部分）
+9. USMART 调试组件（实验 11）
 
 ## 开发与硬件注意事项
 
@@ -113,6 +109,7 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 282KB，余量约 166KB）；串口 IAP 使用 USART1 PA9/PA10 115200
 - Flash/RAM 余量：不要把 WiFi RBL 镜像嵌入固件；继续保持 TF 卡/W25Q128 外部存放；主 SRAM 剩余约 22 KiB（含栈），32 KiB SRAM2 当前未使用，可用于帧影子/大缓冲（需在链接脚本中增加段）
 - LCD 文本缓存：512 项直接映射字符缓存（2 KiB）实现脏字符跳过；`fill_rect` 会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

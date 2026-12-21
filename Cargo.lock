@@ -5412,6 +5412,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "pandora-bootloader"
+version = "0.1.0"
+dependencies = [
+ "cortex-m",
+ "cortex-m-rt",
+ "defmt 1.2.0",
+ "defmt-rtt",
+ "embassy-stm32",
+ "panic-probe",
+]
+
+[[package]]
 name = "pandora-desktop"
 version = "0.1.0"
 dependencies = [

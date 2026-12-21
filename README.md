@@ -11,8 +11,10 @@
 ├── Cargo.lock
 ├── rust-toolchain.toml        # stable + thumbv7em-none-eabihf
 ├── EXPERIMENTS.md             # 官方例程计划、进度与后续路线
-├── firmware/                  # STM32L475VE 固件 (no_std + Embassy)
+├── bootloader/                # 串口 IAP Bootloader (Flash 64KB @0x08000000)
+├── firmware/                  # STM32L475VE 应用固件 (no_std + Embassy, @0x08010000)
 │   ├── .cargo/config.toml     # 在 firmware/ 下默认交叉编译目标
+│   ├── memory.x               # 应用 Flash 0x08010000 / 448KB
 │   ├── Cargo.toml
 │   ├── build.rs               # 编译 C shim + 链接 WICED AP6181 静态库
 │   ├── memory.x               # 512K Flash / 96K RAM / 32K RAM2
@@ -36,7 +38,8 @@
 ├── vendor/embassy-usb-synopsys-otg/ # 本地 OTG 驱动补丁 (批量 Bulk IN)
 ├── desktop/                   # GPUI-Kit 桌面端 (串口 + TCP 双通道显示)
 ├── sdcard/                    # 复制到 TF 卡根目录的文件 + 说明
-└── scripts/check_sdcard.py    # TF 卡文件校验脚本
+├── scripts/check_sdcard.py    # TF 卡文件校验脚本
+└── scripts/iap_flash.py       # USART1 串口 IAP 升级脚本
 ```
 
 ## 固件已实现功能
@@ -48,6 +51,7 @@
 - 网络：DHCPv4（携带 Host Name option 12，路由器可显示设备名）、IPv6 SLAAC、DNS A/AAAA 域名解析、TCP 客户端 (支持域名/IPv4/IPv6 目标)
 - USB OTG FS：USB Mass Storage (MSC) 将 TF 卡作为 U 盘暴露给 PC，适合由 PC 端直接格式化和读写 TF 卡 (PLLSAI1 提供 48MHz USB 时钟；CMD18/CMD25 多块读写 + 批量 Bulk IN)
 - 系统：硬件 RNG、RTC (LSE 走时，内部 UTC，标题栏显示本地时间 + `UTC+8` 时区标记)、EXTI 按键中断、IWDG (5s) + WWDG (25ms)、TIM4 4Hz 更新中断（1Hz 计数）、ADC (VREFINT/内部温度)、DAC (PA4 阶梯输出)
+- 串口 IAP：Bootloader + 应用双区，USART1 115200 帧协议 (CRC16 + CRC32) 升级应用
 - 时间同步：桌面端通过 TCP 立即并每 10s 发送 `$TIME,<unix_utc>` 校准 RTC；同时支持 NTP (SNTP) 客户端：优先使用 `pandora.cfg` 的 `ntp_server`，其次 DHCP option 42，仍未提供则回退 `ntp.aliyun.com`，自动/手动对时；时区偏移可在 `pandora.cfg` 用 `tz_offset` 配置 (默认 +8)
 - RGB 指示灯：启动阶段由 TIM4 4Hz 中断驱动三色轮换；初始化完成后改为每秒短闪一次 (250ms，三色轮换)；待机时每 2s 短闪 15ms
 - 传感器：AHT10 温湿度、AP3216C 光照/接近/红外 (第 4 页诊断页显示)
@@ -78,9 +82,34 @@ DISPLAY=:0 ./target/debug/pandora-desktop
 固件通过根目录 alias 构建/烧录（目标 `thumbv7em-none-eabihf` 与 probe-rs runner 在根 `.cargo/config.toml` 配置）：
 
 ```bash
-cargo fw                            # 构建固件
-DEFMT_LOG=info cargo fw-run --release   # release 烧录并运行
+cargo bl                            # 构建 Bootloader
+cargo bl --release                  # 构建 release Bootloader
+cargo fw                            # 构建应用固件
+DEFMT_LOG=info cargo fw-run --release   # release 烧录应用并运行
 ```
+
+### Flash 分区与 Bootloader
+
+- `0x08000000 .. 0x0800FFFF` (64KB)：串口 IAP Bootloader
+- `0x08010000 .. 0x0807FFFF` (448KB)：应用固件
+- 新板/整片擦除后先烧录一次 Bootloader：
+
+```bash
+cargo bl --release
+probe-rs download --chip STM32L475VE --verify target/thumbv7em-none-eabihf/release/pandora-bootloader
+probe-rs download --chip STM32L475VE --verify target/thumbv7em-none-eabihf/release/pandora-firmware
+```
+
+- Bootloader 启动时等待 500ms 接收 `0x55` 同步字节；无请求则直接跳转应用。应用无效时持续等待串口升级。
+- 串口 IAP 升级（USART1 PA9/PA10，115200；ELF 会自动用 objcopy 提取）：
+
+```bash
+python3 scripts/iap_flash.py --port /dev/ttyUSB0 --bin target/thumbv7em-none-eabihf/release/pandora-firmware
+# 或 ST-Link 虚拟串口
+python3 scripts/iap_flash.py --port /dev/ttyACM0 --bin target/thumbv7em-none-eabihf/release/pandora-firmware
+```
+
+先运行脚本并保持串口打开，然后按复位/重新上电；脚本会持续发送同步字节进入 IAP，擦除、分帧写入、CRC32 校验并跳转应用。
 
 也可以继续在 `firmware/` 目录下构建（`firmware/.cargo/config.toml` 指定默认目标）：
 
