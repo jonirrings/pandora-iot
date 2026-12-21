@@ -426,10 +426,11 @@ impl<'d, const MAX_EP_COUNT: usize> Driver<'d, MAX_EP_COUNT> {
         let fifo_size_words = match D::dir() {
             Direction::Out => (max_packet_size + 3) / 4,
             // INEPTXFD requires minimum size of 16 words.
-            // Give Bulk IN endpoints a 512-byte FIFO so one write can queue
-            // multiple full-speed packets (8 x 64B) without re-arming per packet.
+            // Give Bulk IN endpoints a 384-byte FIFO (6 x 64B) so one write can
+            // queue multiple full-speed packets, while leaving room in the 320-word
+            // FIFO for the MSC + CDC ACM composite (two Bulk IN endpoints).
             Direction::In => {
-                let min_words = if ep_type == EndpointType::Bulk { 128 } else { 16 };
+                let min_words = if ep_type == EndpointType::Bulk { 96 } else { 16 };
                 u16::max((max_packet_size + 3) / 4, min_words)
             }
         };

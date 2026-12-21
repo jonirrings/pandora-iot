@@ -476,7 +476,7 @@ fn stat_box(label: &str, value: String) -> impl IntoElement {
 
 impl Render for PandoraView {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let usb_card = self.render_channel("USB 串口 (ST-Link VCP)", 0x58A6FF, &self.usb);
+        let usb_card = self.render_channel("串口 (调试/命令行)", 0x58A6FF, &self.usb);
         let net_card = self.render_channel("网络 (TCP)", 0x3FB950, &self.net);
 
         div()
@@ -503,7 +503,7 @@ impl Render for PandoraView {
                         div()
                             .text_sm()
                             .text_color(rgb(0x8B949E))
-                            .child("USB 串口 + TCP 双通道实时监控"),
+                            .child("TCP 网络遥测实时监控 · 串口/USB CDC 命令行调试"),
                     ),
             )
             .child(div().flex().gap_4().flex_1().child(usb_card).child(net_card))
@@ -512,8 +512,8 @@ impl Render for PandoraView {
                     .text_xs()
                     .text_color(rgb(0x8B949E))
                     .child(format!(
-                        "串口: 自动检测 /dev/ttyACM* (可用 PANDORA_SERIAL 指定) @ {} 波特率   |   TCP 监听: 0.0.0.0:{}   |   帧格式: $IMU,ax,ay,az,gx,gy,gz,temp(0.1℃)",
-                        BAUD_RATE, TCP_PORT
+                        "遥测: TCP 监听 0.0.0.0:{} (IPv4/IPv6)   |   命令行: USART1 {} 8N1 或 USB CDC ACM   |   帧: $IMU/$ENV/$SYS/$BOOT/$LOG",
+                        TCP_PORT, BAUD_RATE
                     )),
             )
     }

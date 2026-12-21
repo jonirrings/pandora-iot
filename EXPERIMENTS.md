@@ -3,17 +3,17 @@
 最后更新：2026-12-21
 
 - 固件：`firmware/`（STM32L475VE，`no_std` + Embassy）
-- 桌面端：`desktop/`（GPUI-Kit，串口 + TCP `:9000`）
+- 桌面端：`desktop/`（GPUI-Kit，TCP `:9000` 网络遥测 + 串口兼容显示）
 - 参考：正点原子《STM32L475 开发指南-裸机例程 V1.1》36 个 HAL 库例程
 
 状态图例：✅ 完成　🟡 部分完成　⬜ 未开始　➖ 不适用/跳过
 
 ## 总体进度
 
-- 官方 1–36 例程：**29 个完成，0 个部分完成，6 个未开始，1 个跳过**
+- 官方 1–36 例程：**30 个完成，0 个部分完成，5 个未开始，1 个跳过**
 - 实验 0-1 / 0-2 / 0-3 为工程模板/CubeMX 章节，Rust/Embassy 工程不适用
 - 除官方例程外，已额外完成 AP6181 WiFi、IPv4/IPv6/DNS/TCP、桌面端以及 USB OTG MSC 读卡器
-- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 351 KB`、`data ≈ 1.5 KB`、`bss ≈ 77 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
+- 最近验证的 release 固件占用（`DEFMT_LOG=info`）：`text ≈ 348 KB`、`data ≈ 1.5 KB`、`bss ≈ 82 KB`（应用 Flash 分区 448 KB / RAM 96 KB + RAM2 32 KB）
 
 ## 官方例程对照
 
@@ -25,14 +25,14 @@
 | 1 | 跑马灯 (RGB) | ✅ | PE7/PE8/PE9 共阳 RGB；启动 4Hz 轮换，初始化后 1Hz 短闪 (250ms)，待机 2s 慢闪 15ms |
 | 2 | 蜂鸣器 | ✅ | PB2 有源蜂鸣器；默认静音，仅第 6 页遥控 PLAY 响 120ms |
 | 3 | 按键输入 | ✅ | KEY0/KEY2 翻页，KEY1 + WK_UP 双页面动作 (EXTI 中断消抖) |
-| 4 | 串口通讯 | ✅ | USART1 TX (PA9) 115200 8N1：`$IMU` / `$BOOT` / `$LOG` |
+| 4 | 串口通讯 | ✅ | USART1 115200 (PA9 TX / PA10 RX) 用于调试/USMART 命令行，中断环形接收；应用遥测改走 TCP 网络，UART 不再输出遥测帧 |
 | 5 | 外部中断 | ✅ | 按键 EXTI、WK_UP、红外唤醒 |
 | 6 | 独立看门狗 | ✅ | IWDG 5s |
 | 7 | 窗口看门狗 | ✅ | WWDG 25ms，独立任务 + 阻塞路径喂狗 |
 | 8 | 定时器中断 | ✅ | TIM4 4Hz 更新中断（1Hz 计数/启动 RGB）；TIM2 作 Embassy 时间驱动 |
 | 9 | PWM 输出 | ⬜ | 需选未占用定时器，避开 TIM2/TIM3/TIM4/TIM7 |
 | 10 | TFTLCD 显示 | ✅ | ST7789 240×240，SPI3，10 页界面（支持 8×16 ASCII + 16×16 Unicode 汉字混排） |
-| 11 | USMART 调试组件 | ✅ | USART1 115200 双向串口，中断环形接收缓冲 + 文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)，可实时查询/控制页面动作与音频；文件删除命令后续扩展 |
+| 11 | USMART 调试组件 | ✅ | USART1 115200 + USB CDC ACM 共用文本命令行 (help/status/page/vol/play/pause/stop/next/lastrec/rec/led/dac/beep/ntp/ping/imu)；新增 FAT32 命令 `ls`/`stat`/`rm`/`rmdir`/`df` (解析目录、删除文件/空目录、FSInfo 空闲簇统计)；解析执行拆分到 `shell.rs` |
 | 12 | RTC 实时时钟 | ✅ | LSE 走时，内部 UTC，桌面端 TCP `$TIME` 校时 |
 | 13 | 硬件随机数 | ✅ | RNG 生成 TCP 随机种子 |
 | 14 | 待机唤醒 | ✅ | STOP2 实现（非硬件 Standby），RTC 2s 慢闪 RGB；KEY/WK_UP/IR POWER 唤醒 |
@@ -48,7 +48,7 @@
 | 24 | FLASH 模拟 EEPROM | ⬜ | 已有 W25Q128，可按需补内部 Flash 模拟 |
 | 25 | 内存管理 | ➖ | Rust 静态内存/无堆场景跳过 |
 | 26 | SD 卡实验 | ✅ | SPI1 TF 卡驱动 + 500ms 热插拔检测（USB 活跃时暂停） |
-| 27 | FATFS 实验 | ✅ | FAT32 读写：读取配置/RBL/字库/图片/音频与子目录查找；新建 8.3 文件、分配/链接簇、双 FAT 更新、目录项写入与 WAV 头回填 (录音 REC###.WAV)；PC 可经 USB MSC 读写 |
+| 27 | FATFS 实验 | ✅ | FAT32 读写：读取配置/RBL/字库/图片/音频与子目录查找；新建 8.3 文件、分配/链接簇、双 FAT 更新、目录项写入与 WAV 头回填 (录音 REC###.WAV)；命令行支持列目录/stat/删除文件/删除空目录/FSInfo df，PC 可经 USB MSC 读写 |
 | 28 | 汉字显示 | ✅ | UTF-8/Unicode 16×16 点阵字库 `SYSTEM/FONT/FONT16_U.BIN`（21,791 字，PFNT 平坦索引），TF 同步到 W25Q128 0x200000；第 7 页汉字/中英混排显示，KEY1 切换样式 |
 | 29 | 图片显示 | ✅ | 第 8 页从 TF/FAT32 显示 240×240 24-bit BMP（流式）与基线 JPEG (SOF0/4:4:4/4:2:2/4:2:0，≤32KB，自研解码器，复用 SRAM2)，KEY1 切换图片；实测 BMP≈320ms、JPEG≈475ms |
 | 30 | 音乐播放 | ✅ | 第 9 页：ES8388 I2C + SAI1 Block A I2S (PLLSAI2 45.142857MHz，44.1kHz/16-bit/立体声)，流式播放 WAV PCM；KEY1 播放/暂停，WK_UP 下一曲，自动循环 TONE/CHORD/STEREO 及自动发现的 AUDIO/REC###.WAV；遥控器 VOL+/VOL- 调 ES8388 音量 |
@@ -57,7 +57,7 @@
 | 33 | DSP 实验 | ⬜ | 计划 FFT/FIR，可结合 ICM20608 数据 |
 | 34 | 串口 IAP | ✅ | Bootloader @0x08000000 (64KB) + 应用 @0x08010000 (448KB)；USART1 115200 帧协议 (CRC16/CRC32)，`scripts/iap_flash.py` 升级；已实测串口升级并跳转 |
 | 35 | USB 读卡器 (Slave) | ✅ | USB OTG FS MSC 暴露 TF 卡；CMD18/CMD25 + 批量 Bulk IN 256B；release 实测约读 690 KB/s、写 360 KB/s、挂载约 4s |
-| 36 | USB 虚拟串口 (Slave) | ⬜ | 计划 USB CDC ACM |
+| 36 | USB 虚拟串口 (Slave) | ✅ | USB OTG FS 复合设备：MSC (TF 卡) + CDC ACM 命令行串口；IAD 复合描述符，5 个非控制端点；Bulk IN FIFO 384B 适配 320-word 共享 FIFO；CDC 与 UART1 共用 USMART 命令行；已接 OTG 主机实测枚举为 0483:5720 (Pandora TF MSC + CDC)，/dev/ttyACM0 命令行 help/status/ls/stat/df 收发正常 |
 
 ## 已完成的扩展功能
 
@@ -72,18 +72,20 @@
 - 图片显示：BMP 24-bit 流式显示；基线 JPEG 自研解码器（Huffman + 反量化 + f32 IDCT + 最近邻色度上采样），逐 MCU 行 RGB565 输出，解码工作内存放未使用的 32KB SRAM2，主机端与 PIL 解码平均误差约 2–4/255
 - 音频播放/录音：PLLSAI2 (4MHz*79/7=45.142857MHz) + SAI1 A 异步主发/B 内部同步；ES8388 差分 MIC、I2S 16-bit；DMA 环形缓冲与 PCM 转换缓冲复用 SRAM2 0x10004100..0x10008000；FAT32 录音写入支持单段最长 120s；录音文件自动加入第 9 页播放列表；遥控器 VOL+/VOL- 调节 ES8388 输出音量
 - 界面：新增页面使用英文标签；顶部页码右对齐适配两位数；页脚两行 (`K1` / `WK_UP`)；内容区 y24..205
-- USMART 命令行：中断接收环形缓冲 (256B) 避免 50ms 轮询丢字节；命令在 main 主循环解析，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示；USART1 RX=PA10 上拉
+- USMART 命令行：USART1 中断接收环形缓冲 (256B) + USB CDC ACM 通道缓冲；命令在 `shell.rs` 解析执行，可控制页面/音量/播放/录音/LED/DAC/蜂鸣器/NTP/TCP PING/IMU 显示及 FAT32 `ls/stat/rm/rmdir/df`；USART1 RX=PA10 上拉
+- 遥测网络化：`$IMU`/`$ENV`/`$SYS`/`$BOOT`/`$LOG` 仅经 TCP 发送；UART1 仅保留调试/USMART 交互，USB CDC ACM 提供命令行串口
+- 代码结构：`main.rs` 拆分出 `state.rs` / `power.rs` / `ui.rs` / `storage.rs` / `shell.rs` / `usb_app.rs` / `usb_cdc.rs`，`main.rs` 由约 3800 行降至约 1450 行
+- 依赖更新：桌面端 `gpui-kit` 1.0.0 → 1.1.0 (及同源 gpui-base/component/fast 1.1.0/0.1.24、tokio 1.55 等锁文件更新) 构建通过；固件 `embassy-stm32 0.6.0` 为最新版，`embassy-usb 0.7.0`/`embassy-sync 0.9.0` 与当前 embassy-stm32 0.6 依赖体系不兼容，暂不跨大版本升级
 - WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
-- 掉电/复位诊断：USART1 输出 `$BOOT,flags=...` 复位源标志
+- 掉电/复位诊断：TCP 网络遥测在连接后补发 `$BOOT,flags=...` 复位源标志 (UART 不再输出)
 - 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
 
 ## 后续计划
 
 ### 优先级 1
 
-1. **USB CDC 虚拟串口（实验 36）**
-   - 与现有 MSC 组合时需评估端点/FIFO/IAD 和单接口限制
-   - 可用于遥测、命令行与 USMART 类调试
+1. 9 PWM 输出、22 NEC 红外发送、17 DMA、24 内部 Flash 模拟 EEPROM、33 DSP (FFT/FIR) 等剩余例程
+2. 可选：桌面端命令行输入框、TF 录音文件批量管理 (已具备固件 `rm`/`ls` 基础)
 
 ### 优先级 2
 
@@ -105,7 +107,7 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前占用约 352KB，余量约 96KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200
+- Flash 分区：Bootloader @0x08000000 64KB，应用 @0x08010000 448KB（应用当前约 350KB，余量约 98KB）；串口 IAP 与 USMART 命令行共用 USART1 PA9/PA10 115200；USB CDC ACM 另提供命令行串口
 - Flash/RAM 余量：不要把 WiFi RBL/字库/图片嵌入固件；继续保持 TF 卡/W25Q128 外部存放；应用占用约 324 KB/448 KB，主 SRAM 剩余约 18 KiB（含栈），32 KiB SRAM2 用于 JPEG 工作内存（0x10000000，约 16.2 KB）和音频 DMA/PCM 缓冲（0x10004100..0x10008000）
 - W25Q128 分区：WiFi RBL `0x180000` 起约 1 MB；Unicode 字库 `0x200000` 起 1 MB（当前字库 828,416 字节，结束于 `0x2CA400`）
 - LCD 文本缓存：512 项直接映射字符缓存（4 KiB，8 字节/项）实现 ASCII/16×16 汉字脏字符跳过；`fill_rect` 与图片整行写入会自动失效相交字符缓存

@@ -5,5 +5,5 @@ edition = "2024"
 publish = false
 
 [dependencies]
-gpui-kit = "1.0.0"
+gpui-kit = "1.1.0"
 serialport = "4.7"

@@ -16,6 +16,7 @@ pub struct Fat32 {
     pub root_cluster: u32,
     pub num_fats: u32,
     pub fat_sectors: u32,
+    pub fsinfo_lba: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -160,6 +161,12 @@ impl Fat32 {
         }
         let fat_lba = part_lba.checked_add(reserved)?;
         let data_lba = fat_lba.checked_add(fat_sz32.checked_mul(num_fats)?)?;
+        let fsinfo_sec = rd16(&b, 48) as u32;
+        let fsinfo_lba = if fsinfo_sec != 0 && fsinfo_sec != 0xFFFF {
+            part_lba.checked_add(fsinfo_sec)
+        } else {
+            None
+        };
         Some(Fat32 {
             part_lba,
             fat_lba,
@@ -168,6 +175,7 @@ impl Fat32 {
             root_cluster,
             num_fats,
             fat_sectors: fat_sz32,
+            fsinfo_lba,
         })
     }
 
@@ -342,8 +350,9 @@ impl Fat32 {
         self.find_entry_in_dir(sd, self.root_cluster, target_lower)
     }
 
-    /// 按路径查找文件，例如 "PICTURE/PANDORA.BMP"；目录/文件名不区分大小写
-    pub fn find_path(&self, sd: &mut SdCard, path: &str) -> Option<FileEntry> {
+    /// 按路径查找任意目录/文件条目，例如 "PICTURE/PANDORA.BMP" 或 "AUDIO"；
+    /// 目录/文件名不区分大小写，支持 VFAT 长文件名
+    pub fn find_path_any(&self, sd: &mut SdCard, path: &str) -> Option<FileEntry> {
         let mut cluster = self.root_cluster;
         let mut parts = path.split('/').filter(|p| !p.is_empty()).peekable();
         let mut found: Option<FileEntry> = None;
@@ -363,13 +372,20 @@ impl Fat32 {
                 }
                 cluster = entry.cluster;
             } else {
-                if entry.attr & 0x10 != 0 {
-                    return None;
-                }
                 found = Some(entry);
             }
         }
         found
+    }
+
+    /// 按路径查找文件 (不返回目录)
+    pub fn find_path(&self, sd: &mut SdCard, path: &str) -> Option<FileEntry> {
+        let e = self.find_path_any(sd, path)?;
+        if e.attr & 0x10 != 0 {
+            None
+        } else {
+            Some(e)
+        }
     }
 
     /// 读取文件开头最多 buf.len() 字节；返回实际读到的字节数
@@ -839,6 +855,32 @@ impl Fat32 {
         Some(rd32(&b, idx * 4) & FAT_MASK)
     }
 
+    /// 更新 FAT32 FSInfo 扇区中的空闲簇计数 (簇从未分配 <-> 已分配转换时调用)
+    fn fsinfo_update_free(&self, sd: &mut SdCard, delta: i32) {
+        let Some(lba) = self.fsinfo_lba else {
+            return;
+        };
+        let mut sec = [0u8; 512];
+        if !sd.read_block(lba, &mut sec) {
+            return;
+        }
+        if rd32(&sec, 0) != 0x4161_5252 || rd32(&sec, 484) != 0x6141_7272 {
+            return;
+        }
+        let free = rd32(&sec, 488);
+        if free == 0xFFFF_FFFF {
+            return;
+        }
+        let new_free = if delta < 0 {
+            free.saturating_sub((-delta) as u32)
+        } else {
+            free.saturating_add(delta as u32)
+        };
+        wr32(&mut sec, 488, new_free);
+        let _ = sd.write_block(lba, &sec);
+        crate::wwdg_pet();
+    }
+
     fn fat_set(&self, sd: &mut SdCard, cluster: u32, value: u32) -> bool {
         let Some(fat_off) = cluster.checked_mul(4) else {
             return false;
@@ -846,18 +888,28 @@ impl Fat32 {
         let sec = self.fat_lba + fat_off / 512;
         let idx = ((fat_off % 512) / 4) as usize;
         let mut b = [0u8; 512];
+        let mut old_first = 0u32;
         for f in 0..self.num_fats {
             let s = sec + f * self.fat_sectors;
             if !sd.read_block(s, &mut b) {
                 return false;
             }
             let old = rd32(&b, idx * 4);
+            if f == 0 {
+                old_first = old & FAT_MASK;
+            }
             let new = (old & !FAT_MASK) | (value & FAT_MASK);
             wr32(&mut b, idx * 4, new);
             if !sd.write_block(s, &b) {
                 return false;
             }
             crate::wwdg_pet();
+        }
+        let new_val = value & FAT_MASK;
+        if old_first == 0 && new_val != 0 {
+            self.fsinfo_update_free(sd, -1);
+        } else if old_first != 0 && new_val == 0 {
+            self.fsinfo_update_free(sd, 1);
         }
         true
     }
@@ -1090,4 +1142,413 @@ pub fn make_name83(base: &[u8], ext: &[u8]) -> Option<[u8; 11]> {
         out[8 + i] = b.to_ascii_uppercase();
     }
     Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// 文件系统命令行支持: 列目录、stat、删除文件/空目录、容量统计
+// ---------------------------------------------------------------------------
+impl Fat32 {
+    /// 统计 FAT 空闲簇数与总簇数 (返回 (free, total))
+    pub fn free_clusters(&self, sd: &mut SdCard) -> Option<(u32, u32)> {
+        let entries_total = self.fat_sectors.saturating_mul(128);
+        let total = entries_total.saturating_sub(2);
+        // 优先读取 FAT32 FSInfo 扇区 (O(1))，避免扫描整张 FAT 导致长时间阻塞
+        if let Some(lba) = self.fsinfo_lba {
+            let mut sec = [0u8; 512];
+            if sd.read_block(lba, &mut sec)
+                && rd32(&sec, 0) == 0x4161_5252
+                && rd32(&sec, 484) == 0x6141_7272
+            {
+                let free = rd32(&sec, 488);
+                if free <= total {
+                    return Some((free, total));
+                }
+            }
+        }
+        // 回退: 扫描 FAT 统计空闲簇 (较慢，仅在 FSInfo 不可用时执行)
+        let mut free = 0u32;
+        for s in 0..self.fat_sectors {
+            let mut sec = [0u8; 512];
+            if !sd.read_block(self.fat_lba + s, &mut sec) {
+                return None;
+            }
+            if s & 31 == 0 {
+                crate::wwdg_pet();
+            }
+            for i in 0..128u32 {
+                let cl = s * 128 + i;
+                if cl < 2 || cl >= entries_total {
+                    continue;
+                }
+                let v = rd32(&sec, (i * 4) as usize) & 0x0FFF_FFFF;
+                if v == 0 {
+                    free += 1;
+                }
+            }
+        }
+        Some((free, total))
+    }
+
+    /// 解析目录路径 -> 目录起始簇 (根目录或子目录)
+    pub fn resolve_dir(&self, sd: &mut SdCard, path: &str) -> Option<u32> {
+        let p = path.trim().trim_matches('/');
+        if p.is_empty() || p == "." {
+            return Some(self.root_cluster);
+        }
+        let e = self.find_path_any(sd, p)?;
+        if e.attr & 0x10 != 0 && e.cluster >= 2 {
+            Some(e.cluster)
+        } else {
+            None
+        }
+    }
+
+    /// 列出目录中的 8.3 条目 (非 LFN/卷标/已删除)；回调参数: 名称, 大小, 属性
+    pub fn list_dir<F: FnMut(&str, u32, u8)>(
+        &self,
+        sd: &mut SdCard,
+        path: &str,
+        mut cb: F,
+    ) -> Option<u32> {
+        let mut cluster = self.resolve_dir(sd, path)?;
+        let mut count = 0u32;
+        let mut guard = 0u32;
+        while cluster >= 2 && guard < 65536 {
+            guard += 1;
+            let base = self.cluster_lba(cluster);
+            for sec_i in 0..self.sectors_per_cluster {
+                let mut sec = [0u8; 512];
+                if !sd.read_block(base + sec_i, &mut sec) {
+                    return None;
+                }
+                crate::wwdg_pet();
+                for e in 0..16 {
+                    let entry = &sec[e * 32..(e + 1) * 32];
+                    if entry[0] == 0x00 {
+                        return Some(count);
+                    }
+                    if entry[0] == 0xE5 {
+                        continue;
+                    }
+                    let attr = entry[11];
+                    if attr == 0x0F || attr & 0x08 != 0 {
+                        continue;
+                    }
+                    let (nbuf, nlen) = format_short_name(&entry[0..11]);
+                    let name = core::str::from_utf8(&nbuf[..nlen]).unwrap_or("?");
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    cb(name, rd32(entry, 28), attr);
+                    count += 1;
+                }
+            }
+            match self.fat_next(sd, cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        Some(count)
+    }
+
+    fn link_cluster_of_path<'a>(&self, path: &'a str) -> Option<(&'a str, &'a str)> {
+        let p = path.trim().trim_matches('/');
+        if p.is_empty() || p == "." {
+            return None;
+        }
+        match p.rfind('/') {
+            Some(i) => Some((&p[..i], &p[i + 1..])),
+            None => Some(("", p)),
+        }
+    }
+
+    fn find_entry_with_slots(
+        &self,
+        sd: &mut SdCard,
+        start_cluster: u32,
+        target_lower: &str,
+    ) -> Option<(FileEntry, [DirSlot; 20], usize, DirSlot)> {
+        let mut dir_cluster = start_cluster;
+        let mut lfn = [0xFFFFu16; 64];
+        let mut lfn_len = 0usize;
+        let mut lfn_active = false;
+        let mut lfn_slots = [DirSlot {
+            sector: 0,
+            offset: 0,
+        }; 20];
+        let mut lfn_count = 0usize;
+        let mut clusters = 0u32;
+
+        while dir_cluster >= 2 && clusters < 65536 {
+            clusters += 1;
+            let base = self.cluster_lba(dir_cluster);
+            for sec_i in 0..self.sectors_per_cluster {
+                let mut sec = [0u8; 512];
+                if !sd.read_block(base + sec_i, &mut sec) {
+                    return None;
+                }
+                for e in 0..16 {
+                    let entry = &sec[e * 32..(e + 1) * 32];
+                    let first = entry[0];
+                    if first == 0x00 {
+                        return None;
+                    }
+                    let slot = DirSlot {
+                        sector: base + sec_i,
+                        offset: (e * 32) as u16,
+                    };
+                    if first == 0xE5 {
+                        lfn_active = false;
+                        lfn_len = 0;
+                        lfn_count = 0;
+                        continue;
+                    }
+                    let attr = entry[11];
+                    if attr == 0x0F {
+                        let ord = first & 0x1F;
+                        if ord == 0 || ord > 20 {
+                            lfn_active = false;
+                            lfn_count = 0;
+                            continue;
+                        }
+                        let oslot = (ord - 1) as usize;
+                        if first & 0x40 != 0 {
+                            lfn = [0xFFFFu16; 64];
+                            lfn_active = true;
+                            lfn_len = 0;
+                            lfn_count = 0;
+                        }
+                        if lfn_active && oslot < 5 {
+                            Self::read_lfn_chars(entry, oslot, &mut lfn);
+                            let end = (oslot + 1) * 13;
+                            if end > lfn_len {
+                                lfn_len = end.min(64);
+                            }
+                            if lfn_count < 20 {
+                                lfn_slots[lfn_count] = slot;
+                                lfn_count += 1;
+                            }
+                        } else {
+                            lfn_active = false;
+                            lfn_count = 0;
+                        }
+                        continue;
+                    }
+                    let matched = if attr & 0x08 != 0 {
+                        false
+                    } else {
+                        Self::short_or_lfn_matches(
+                            &entry[0..11],
+                            &lfn,
+                            if lfn_active { lfn_len } else { 0 },
+                            target_lower,
+                        )
+                    };
+                    if matched {
+                        let hi = rd16(entry, 20) as u32;
+                        let lo = rd16(entry, 26) as u32;
+                        return Some((
+                            FileEntry {
+                                cluster: (hi << 16) | lo,
+                                size: rd32(entry, 28),
+                                attr,
+                            },
+                            lfn_slots,
+                            lfn_count,
+                            slot,
+                        ));
+                    }
+                    lfn_active = false;
+                    lfn_len = 0;
+                    lfn_count = 0;
+                }
+            }
+            match self.fat_next(sd, dir_cluster) {
+                Some(next) => dir_cluster = next,
+                None => break,
+            }
+        }
+        None
+    }
+
+    fn mark_slots_deleted(&self, sd: &mut SdCard, slots: &[DirSlot]) -> bool {
+        for s in slots {
+            let mut sec = [0u8; 512];
+            if !sd.read_block(s.sector, &mut sec) {
+                return false;
+            }
+            let off = s.offset as usize;
+            if off + 32 > 512 {
+                return false;
+            }
+            sec[off] = 0xE5;
+            if !sd.write_block(s.sector, &sec) {
+                return false;
+            }
+            crate::wwdg_pet();
+        }
+        true
+    }
+
+    fn free_cluster_chain(&self, sd: &mut SdCard, start: u32) -> bool {
+        let mut c = start;
+        let mut guard = 0u32;
+        while c >= 2 && c < 0x0FFF_FFF8 && guard < 2_000_000 {
+            guard += 1;
+            let Some(next) = self.fat_get(sd, c) else {
+                return false;
+            };
+            if !self.fat_set(sd, c, 0) {
+                return false;
+            }
+            if next >= 0x0FFF_FFF8 || next < 2 {
+                break;
+            }
+            c = next;
+        }
+        true
+    }
+
+    fn lower_path_component<'a>(s: &'a str, buf: &'a mut [u8; 64]) -> Option<&'a str> {
+        let b = s.as_bytes();
+        if b.is_empty() || b.len() >= 64 {
+            return None;
+        }
+        for (i, &ch) in b.iter().enumerate() {
+            if ch >= 0x80 {
+                return None;
+            }
+            buf[i] = if ch.is_ascii_uppercase() {
+                ch + 32
+            } else {
+                ch
+            };
+        }
+        core::str::from_utf8(&buf[..b.len()]).ok()
+    }
+
+    /// 删除文件：释放簇链并将目录项（含同组 LFN）标记为 0xE5
+    pub fn delete_file(&self, sd: &mut SdCard, path: &str) -> Result<(), ()> {
+        let (parent, name) = self.link_cluster_of_path(path).ok_or(())?;
+        if name.is_empty() {
+            return Err(());
+        }
+        let dir_cluster = self.resolve_dir(sd, parent).ok_or(())?;
+        let mut lowbuf = [0u8; 64];
+        let target = Self::lower_path_component(name, &mut lowbuf).ok_or(())?;
+        let (file, lfn_slots, lfn_count, short_slot) = self
+            .find_entry_with_slots(sd, dir_cluster, target)
+            .ok_or(())?;
+        if file.attr & 0x10 != 0 {
+            return Err(()); // 目录需用 rmdir
+        }
+        if file.cluster >= 2 {
+            if !self.free_cluster_chain(sd, file.cluster) {
+                return Err(());
+            }
+        }
+        let mut slots = [DirSlot {
+            sector: 0,
+            offset: 0,
+        }; 21];
+        for i in 0..lfn_count.min(20) {
+            slots[i] = lfn_slots[i];
+        }
+        slots[lfn_count.min(20)] = short_slot;
+        if !self.mark_slots_deleted(sd, &slots[..lfn_count.min(20) + 1]) {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    /// 删除空目录：目录内存在任何有效条目则失败
+    pub fn delete_dir(&self, sd: &mut SdCard, path: &str) -> Result<(), ()> {
+        let (parent, name) = self.link_cluster_of_path(path).ok_or(())?;
+        if name.is_empty() {
+            return Err(());
+        }
+        let dir_cluster = self.resolve_dir(sd, parent).ok_or(())?;
+        let mut lowbuf = [0u8; 64];
+        let target = Self::lower_path_component(name, &mut lowbuf).ok_or(())?;
+        let (file, lfn_slots, lfn_count, short_slot) = self
+            .find_entry_with_slots(sd, dir_cluster, target)
+            .ok_or(())?;
+        if file.attr & 0x10 == 0 || file.cluster < 2 {
+            return Err(());
+        }
+        // 检查目录是否为空
+        let mut cluster = file.cluster;
+        let mut guard = 0u32;
+        while cluster >= 2 && guard < 65536 {
+            guard += 1;
+            let base = self.cluster_lba(cluster);
+            for sec_i in 0..self.sectors_per_cluster {
+                let mut sec = [0u8; 512];
+                if !sd.read_block(base + sec_i, &mut sec) {
+                    return Err(());
+                }
+                for e in 0..16 {
+                    let entry = &sec[e * 32..(e + 1) * 32];
+                    if entry[0] == 0x00 {
+                        break;
+                    }
+                    if entry[0] == 0xE5 || entry[11] == 0x0F || entry[11] & 0x08 != 0 {
+                        continue;
+                    }
+                    return Err(()); // 非空目录
+                }
+            }
+            match self.fat_next(sd, cluster) {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+        if !self.free_cluster_chain(sd, file.cluster) {
+            return Err(());
+        }
+        let mut slots = [DirSlot {
+            sector: 0,
+            offset: 0,
+        }; 21];
+        for i in 0..lfn_count.min(20) {
+            slots[i] = lfn_slots[i];
+        }
+        slots[lfn_count.min(20)] = short_slot;
+        if !self.mark_slots_deleted(sd, &slots[..lfn_count.min(20) + 1]) {
+            return Err(());
+        }
+        Ok(())
+    }
+}
+
+fn format_short_name(raw: &[u8]) -> ([u8; 13], usize) {
+    let mut nlen = 8usize;
+    while nlen > 0 && raw[nlen - 1] == b' ' {
+        nlen -= 1;
+    }
+    let mut elen = 3usize;
+    while elen > 0 && raw[8 + elen - 1] == b' ' {
+        elen -= 1;
+    }
+    let mut out = [0u8; 13];
+    let mut pos = 0usize;
+    for &b in &raw[..nlen] {
+        if pos < out.len() {
+            out[pos] = if b.is_ascii_lowercase() { b } else { b.to_ascii_lowercase() };
+            pos += 1;
+        }
+    }
+    if elen > 0 {
+        if pos < out.len() {
+            out[pos] = b'.';
+            pos += 1;
+        }
+        for &b in &raw[8..8 + elen] {
+            if pos < out.len() {
+                out[pos] = if b.is_ascii_lowercase() { b } else { b.to_ascii_lowercase() };
+                pos += 1;
+            }
+        }
+    }
+    (out, pos)
 }
