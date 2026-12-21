@@ -59,21 +59,21 @@ RGB 指示与待机:
 - 启动阶段 RGB 4Hz 三色轮换；初始化完成后每秒短闪一次 (亮 250ms，三色轮换)
 - 无操作 standby_sec 秒后关闭屏幕背光并进入 STOP2 低功耗待机，RGB 改为每 2s 短闪 15ms
 - 任意 KEY0/KEY1/KEY2、WK_UP 或遥控器 POWER 键唤醒并恢复背光
-- 蜂鸣器默认不响；进入第 6 页 (KEY0/KEY2 翻页或遥控器数字 6) 后按 KEY1 或遥控器 PLAY 键短响 120ms
+- 蜂鸣器默认不响；第 6 页按 KEY1 / 遥控器 PLAY 短响 120ms，按 WK_UP 短响 500ms
 
-页面与 KEY1 动作:
-- 第 1 页 IMU : KEY1 开关 $IMU 遥测输出 (UART/网络)
-- 第 2 页 SYS : KEY1 开关 RGB LED
-- 第 3 页 NET : KEY1 立即触发 NTP 对时
-- 第 4 页 ENV : KEY1 开关 DAC 阶梯输出
-- 第 5 页 IR  : KEY1 清空红外接收统计
-- 第 6 页 BUZZ: KEY1 短响蜂鸣器 120ms
-- 第 7 页 汉字: KEY1 切换配色/高亮样式 (UTF-8/Unicode 16x16 点阵字库)
-- 第 8 页 图片: KEY1 切换下一张图片 (PANDORA.BMP / PANDORA.JPG / COLOR_BARS.BMP)
-- 第 9 页 PLAY: WAV 音乐播放 (内置 TONE/CHORD/STEREO + 自动发现 AUDIO/REC###.WAV)，KEY1 播放/暂停
-- 第 10 页 REC : 录音机，KEY1 开始/停止并保存 AUDIO/REC###.WAV (PCM 16bit 44.1kHz 立体声)
-- KEY0=下一页, KEY2=上一页；遥控器数字键 1..8 直接跳转对应页面，UP/DOWN/LEFT/RIGHT 翻页
-- 遥控器 VOL+/VOL- 调节 ES8388 耳机音量 (每步约 2dB，范围 -30dB..+3dB)
+页面与双按键动作 (KEY0=下一页, KEY2=上一页，保持不变):
+- 第 1 页 IMU : KEY1 开关 $IMU 遥测; WK_UP 切换 RAW / SCALED (mg, dps)
+- 第 2 页 SYS : KEY1 开关 RGB LED; WK_UP 循环 LED 模式 AUTO/RED/GREEN/BLUE
+- 第 3 页 NET : KEY1 立即 NTP 对时; WK_UP 经 TCP 发送 $PING
+- 第 4 页 ENV : KEY1 开关 DAC 阶梯输出; WK_UP DAC 手动步进 +512
+- 第 5 页 IR  : KEY1 清空统计; WK_UP 冻结/继续 HOLD 动态刷新
+- 第 6 页 BUZZ: KEY1 短响 120ms; WK_UP 短响 500ms
+- 第 7 页 ZH  : KEY1 切换配色/高亮样式; WK_UP 切换中文示例文本组
+- 第 8 页 IMG : KEY1 下一张图片; WK_UP 上一张图片
+- 第 9 页 PLAY: KEY1 播放/暂停; WK_UP 下一曲 (内置 TONE/CHORD/STEREO + 自动发现 AUDIO/REC###.WAV)
+- 第 10 页 REC: KEY1 开始/停止并保存 AUDIO/REC###.WAV (播放上次录音时按 KEY1 停止); WK_UP 播放最后一段录音
+- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 翻页；VOL+/VOL- 调节 ES8388 音量
+- 页脚两行显示: 第 1 行 `K2:< K0:>` 与 `K1:...`，第 2 行 `WK_UP:...`
 - 录音文件最长 120 秒，保存在 TF 卡 AUDIO/ 目录；重新进入第 9 页播放时会自动加入播放列表
 - 音频输出请使用 3.5mm 耳机或有源音箱；录音输入为板载 MIC
 

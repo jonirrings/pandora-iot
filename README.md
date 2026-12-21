@@ -62,23 +62,25 @@
 - 红外：NEC 遥控接收，第 5 页显示地址/键值/命令/符号/连发次数/帧数，按键可控制翻页、LED，第 6 页 PLAY 短响蜂鸣器
 - 桌面端同时接收串口与 TCP `:9000` (IPv4/IPv6 双栈)
 - LCD 文本字符级脏更新：驱动缓存 8x16 ASCII / 16x16 中文字符单元 (512 项/4KB)，按 Unicode 码点缓存，未变化的字符/颜色跳过 SPI 写入
+- 页面操作统一为双动作：KEY0=下一页、KEY2=上一页；每页 KEY1 + WK_UP 各绑定一个页面动作，页脚两行分别显示 `K1:` 与 `WK_UP:` 提示，内容区 y24..205，页脚 y206..239
 - 汉字显示（实验 28）：UTF-8 字符串直接按 Unicode 查 PFNT 16x16 点阵（W25Q128 字库分区），缺失字模显示空心方框
 - 图片显示（实验 29）：240×240 24-bit BMP 逐行流式显示；基线 JPEG (SOF0/8-bit/1 或 3 分量/4:4:4/4:2:2/4:2:0，≤32KB) 使用自研轻量解码器逐 MCU 行输出 RGB565，工作内存复用 32KB SRAM2
 - 音乐播放（实验 30）：ES8388 (I2C) + SAI1 Block A I2S (PLLSAI2 45.14MHz，44.1kHz/16-bit/立体声)，从 TF 卡流式播放 WAV PCM，支持播放/暂停、自动切下一曲；播放列表为 `AUDIO/TONE.CHORD/STEREO.WAV` + 自动发现的 `AUDIO/REC###.WAV` 录音
 - 录音机（实验 31）：ES8388 差分 MIC 输入 + SAI1 Block B 同步接收 (44.1kHz/16-bit/立体声)，新增 FAT32 文件创建/簇分配/扇区写入/目录更新与 WAV 头回填，保存到 `AUDIO/REC###.WAV`，最长 120 秒；录音结束后可在第 9 页作为曲目播放
 - 遥控器 VOL+/VOL-：调节 ES8388 耳机输出音量 (0..33 级，每步 2 级，-30dB..+3dB)，UP/DOWN/LEFT/RIGHT 翻页
-- 页面与 KEY1 动作：
-  1. IMU：六轴/温度数据，KEY1 开关 `$IMU` 遥测
-  2. SYS：外设/TF/配置/WiFi 固件/RGB/遥测/复位源，KEY1 开关 RGB LED
-  3. NET：网络状态 + 时间/NTP 状态，KEY1 立即触发 NTP 对时
-  4. ENV：AHT10/AP3216C/ADC/DAC/TIM4/RNG，KEY1 开关 DAC 阶梯输出
-  5. IR：NEC 红外状态，KEY1 清空统计
-  6. BUZZ：蜂鸣器说明，KEY1 短响 120ms
-  7. ZH：汉字显示实验（UTF-8/Unicode 16×16 点阵），KEY1 切换配色/高亮样式
-  8. IMG：图片显示实验（BMP/JPEG 交替），KEY1 切换下一张图片
-  9. PLAY：WAV 音乐播放（含 `AUDIO/REC###.WAV` 录音），KEY1 播放/暂停
- 10. REC：录音机，KEY1 开始 / 停止并保存 `AUDIO/REC###.WAV`
-- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 翻页；VOL+/VOL- 调节音量
+- 10 页界面与双按键动作（KEY0/KEY2 保持翻页）：
+  1. IMU：六轴/温度数据；KEY1 开关 `$IMU` 遥测；WK_UP 切换原始值 RAW / 物理单位 SCALED (mg, dps)
+  2. SYS：外设/TF/配置/WiFi 固件/RGB/遥测/复位源；KEY1 开关 RGB LED；WK_UP 循环 LED 模式 AUTO/RED/GREEN/BLUE
+  3. NET：网络状态 + 时间/NTP 状态；KEY1 立即触发 NTP 对时；WK_UP 经 TCP 发送 `$PING`
+  4. ENV：AHT10/AP3216C/ADC/DAC/TIM4/RNG；KEY1 开关 DAC 阶梯输出；WK_UP DAC 手动步进 +512
+  5. IR：NEC 红外状态；KEY1 清空统计；WK_UP 冻结/继续动态刷新 (HOLD)
+  6. BUZZ：蜂鸣器说明与按键测试；KEY1 短响 120ms；WK_UP 短响 500ms（按住/连续触发忽略）
+  7. ZH：汉字显示实验（UTF-8/Unicode 16×16 点阵）；KEY1 切换配色/高亮样式；WK_UP 切换中文示例文本组
+  8. IMG：图片显示实验 (BMP/JPEG)；KEY1 下一张；WK_UP 上一张
+  9. PLAY：WAV 音乐播放（内置 TONE/CHORD/STEREO + 自动发现的 `AUDIO/REC###.WAV`）；KEY1 播放/暂停；WK_UP 下一曲
+ 10. REC：录音机；KEY1 开始/停止并保存 `AUDIO/REC###.WAV`（播放上次录音时按 KEY1 可停止）；WK_UP 播放最后一段录音
+- 遥控器数字键 1..8 直接跳转对应页面；UP/DOWN/LEFT/RIGHT 翻页；VOL+/VOL- 调节 ES8388 音量
+- 界面文字使用英文标签（第 7 页保留中文示例文本用于验证字库）；顶部页码右对齐，`10/10` 不超出屏幕
 - 例程计划与详细进度见 [EXPERIMENTS.md](EXPERIMENTS.md)
 
 ## 构建与烧录

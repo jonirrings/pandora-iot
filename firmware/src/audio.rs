@@ -59,7 +59,9 @@ const MAX_REC_SCAN: u16 = 99;
 #[derive(Clone, Copy)]
 pub enum AudioCmd {
     StartPlay(u8),
+    StartPlayLastRecord,
     TogglePause,
+    NextTrack,
     Stop,
     StartRecord,
     StopRecord,
@@ -242,6 +244,7 @@ async fn run_playback(
     dma_tx: &Peri<'static, DMA2_CH1>,
     sd_mutex: &'static Mutex<CriticalSectionRawMutex, SdCard>,
     start_track: u8,
+    start_last_record: bool,
 ) {
     // 清空 TX DMA 环形缓冲为 0，确保欠载时输出静音而不是杂音
     unsafe {
@@ -269,8 +272,17 @@ async fn run_playback(
         return;
     }
     TRACK_TOTAL.store(playlist.count as u8, Ordering::Relaxed);
+    let mut start_idx = (start_track as usize) % playlist.count;
+    if start_last_record {
+        if let Some(pos) = playlist.rec_nums[..playlist.count]
+            .iter()
+            .rposition(|&n| n != 0)
+        {
+            start_idx = pos;
+        }
+    }
     let mut ctx = PlayCtx {
-        track: (start_track as usize) % playlist.count,
+        track: start_idx,
         cursor: None,
         wav: None,
         paused: false,
@@ -292,6 +304,13 @@ async fn run_playback(
                 }
                 AudioCmd::Stop => {
                     stop = true;
+                }
+                AudioCmd::NextTrack => {
+                    ctx.track = (ctx.track + 1) % playlist.count;
+                    ctx.cursor = None;
+                    ctx.wav = None;
+                    pos_frames = 0;
+                    defmt::info!("AUDIO: next track -> {}/{}", ctx.track as u32 + 1, playlist.count as u32);
                 }
                 AudioCmd::SetTrack(t) => {
                     ctx.track = (t as usize) % playlist.count;
@@ -642,7 +661,13 @@ pub async fn audio_task(
         match AUDIO_CMD.receive().await {
             AudioCmd::StartPlay(track) => {
                 run_playback(
-                    &sai_peri, &pe2, &pe4, &pe5, &pe6, &dma_tx, sd_mutex, track,
+                    &sai_peri, &pe2, &pe4, &pe5, &pe6, &dma_tx, sd_mutex, track, false,
+                )
+                .await;
+            }
+            AudioCmd::StartPlayLastRecord => {
+                run_playback(
+                    &sai_peri, &pe2, &pe4, &pe5, &pe6, &dma_tx, sd_mutex, 0, true,
                 )
                 .await;
             }

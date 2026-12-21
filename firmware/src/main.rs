@@ -142,7 +142,14 @@ const PAGE_IMG: u8 = 7;
 const PAGE_PLAY: u8 = 8;
 const PAGE_REC: u8 = 9;
 static ZH_STYLE: AtomicU8 = AtomicU8::new(0);
+static ZH_SAMPLE: AtomicU8 = AtomicU8::new(0);
 static IMG_INDEX: AtomicU8 = AtomicU8::new(0);
+/// IMU 显示单位: false=原始 ADC 值, true=mg/dps 物理量
+static IMU_SCALED: AtomicBool = AtomicBool::new(false);
+/// RGB 模式: 0=自动 1Hz 轮换, 1=常亮红, 2=常亮绿, 3=常亮蓝
+static LED_MODE: AtomicU8 = AtomicU8::new(0);
+/// 红外页 WK_UP 冻结/继续动态刷新
+static IR_HOLD: AtomicBool = AtomicBool::new(false);
 /// ES8388 耳机输出音量 0..33 (0=-30dB, 30=0dB, 33=+3dB)，默认 24 = -6dB
 static AUDIO_VOLUME: AtomicU8 = AtomicU8::new(24);
 const IMG_PATHS: [&str; 3] = [
@@ -174,6 +181,7 @@ static ADC_TEMP_TENTHS: AtomicI32 = AtomicI32::new(0);
 static DAC_LAST: AtomicU32 = AtomicU32::new(0);
 static TIM4_TICKS: AtomicU32 = AtomicU32::new(0);
 static BEEPING: AtomicBool = AtomicBool::new(false);
+static BEEP_DURATION_MS: AtomicU32 = AtomicU32::new(120);
 static BEEP_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// 显示时区偏移 (小时), RTC 内部保存 UTC, 显示时换算为本地时间
 static TZ_OFFSET_HOURS: AtomicI32 = AtomicI32::new(8);
@@ -219,16 +227,44 @@ impl Handler<TIM4> for Tim4Handler {
                 }
             });
         } else if LED_ENABLED.load(Ordering::Relaxed) {
-            // 初始化完成后 1Hz 闪一次: 每次亮 250ms, 按 R/G/B 轮换颜色
-            if sub == 0 {
-                let c = TIM4_TICKS.load(Ordering::Relaxed) % 3;
-                embassy_stm32::pac::GPIOE.bsrr().write(|w| match c {
-                    0 => {
+            let mode = LED_MODE.load(Ordering::Relaxed);
+            if mode == 0 {
+                // 初始化完成后 1Hz 闪一次: 每次亮 250ms, 按 R/G/B 轮换颜色
+                if sub == 0 {
+                    let c = TIM4_TICKS.load(Ordering::Relaxed) % 3;
+                    embassy_stm32::pac::GPIOE.bsrr().write(|w| match c {
+                        0 => {
+                            w.set_br(7, true);
+                            w.set_bs(8, true);
+                            w.set_bs(9, true);
+                        }
+                        1 => {
+                            w.set_bs(7, true);
+                            w.set_br(8, true);
+                            w.set_bs(9, true);
+                        }
+                        _ => {
+                            w.set_bs(7, true);
+                            w.set_bs(8, true);
+                            w.set_br(9, true);
+                        }
+                    });
+                } else if sub == 1 {
+                    embassy_stm32::pac::GPIOE.bsrr().write(|w| {
+                        w.set_bs(7, true);
+                        w.set_bs(8, true);
+                        w.set_bs(9, true);
+                    });
+                }
+            } else {
+                // 常亮指定颜色 (PE7/8/9 低有效)
+                embassy_stm32::pac::GPIOE.bsrr().write(|w| match mode {
+                    1 => {
                         w.set_br(7, true);
                         w.set_bs(8, true);
                         w.set_bs(9, true);
                     }
-                    1 => {
+                    2 => {
                         w.set_bs(7, true);
                         w.set_br(8, true);
                         w.set_bs(9, true);
@@ -238,12 +274,6 @@ impl Handler<TIM4> for Tim4Handler {
                         w.set_bs(8, true);
                         w.set_br(9, true);
                     }
-                });
-            } else if sub == 1 {
-                embassy_stm32::pac::GPIOE.bsrr().write(|w| {
-                    w.set_bs(7, true);
-                    w.set_bs(8, true);
-                    w.set_bs(9, true);
                 });
             }
         } else {
@@ -862,8 +892,9 @@ fn adjust_volume(i2c: &mut BitI2c, delta: i8) {
     }
 }
 
-fn trigger_beep() -> bool {
+fn trigger_beep_ms(ms: u32) -> bool {
     if !BEEPING.swap(true, Ordering::Relaxed) {
+        BEEP_DURATION_MS.store(ms, Ordering::Relaxed);
         BEEP_SIGNAL.signal(());
         true
     } else {
@@ -871,67 +902,128 @@ fn trigger_beep() -> bool {
     }
 }
 
-/// 页脚: 固定翻页提示 + 当前页 KEY1 动作提示
+fn trigger_beep() -> bool {
+    trigger_beep_ms(120)
+}
+
+fn led_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "RED",
+        2 => "GREEN",
+        3 => "BLUE",
+        _ => "AUTO",
+    }
+}
+
+fn apply_rgb(red: &mut Output<'static>, green: &mut Output<'static>, blue: &mut Output<'static>, on: bool, mode: u8) {
+    if !on {
+        red.set_high();
+        green.set_high();
+        blue.set_high();
+        return;
+    }
+    match mode {
+        1 => {
+            red.set_low();
+            green.set_high();
+            blue.set_high();
+        }
+        2 => {
+            red.set_high();
+            green.set_low();
+            blue.set_high();
+        }
+        3 => {
+            red.set_high();
+            green.set_high();
+            blue.set_low();
+        }
+        _ => {}
+    }
+}
+
+/// 页脚 (y206..239): 第 1 行 K2/K0 翻页 + KEY1 动作，第 2 行 WK_UP 动作
 fn draw_footer(lcd: &mut Lcd, page: u8) {
-    lcd.fill_rect(0, 210, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
-    lcd.show_string(6, 216, "K2:< K0:>", COLOR_CYAN, COLOR_BLACK);
-    let mut lb = LineBuf::new();
-    let col = match page {
+    lcd.fill_rect(0, 206, LCD_WIDTH - 1, LCD_HEIGHT - 1, COLOR_BLACK);
+    lcd.show_string(6, 206, "K2:< K0:>", COLOR_CYAN, COLOR_BLACK);
+    let mut k1 = LineBuf::new();
+    let mut wk = LineBuf::new();
+    let mut k1_col = COLOR_YELLOW;
+    let mut wk_col = COLOR_GREEN;
+    match page {
         PAGE_IMU => {
             let on = IMU_TELEMETRY_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut lb, format_args!("K1:TELEM {}", if on { "ON" } else { "OFF" }));
-            if on { COLOR_GREEN } else { COLOR_YELLOW }
+            let _ = core::fmt::write(&mut k1, format_args!("K1:TELEM {}", if on { "ON" } else { "OFF" }));
+            k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
+            let _ = core::fmt::write(
+                &mut wk,
+                format_args!("WK_UP:UNITS {}", if IMU_SCALED.load(Ordering::Relaxed) { "SCALED" } else { "RAW" }),
+            );
         }
         PAGE_SYS => {
             let on = LED_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut lb, format_args!("K1:LED {}", if on { "ON" } else { "OFF" }));
-            if on { COLOR_GREEN } else { COLOR_YELLOW }
+            let _ = core::fmt::write(&mut k1, format_args!("K1:LED {}", if on { "ON" } else { "OFF" }));
+            k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
+            let _ = core::fmt::write(
+                &mut wk,
+                format_args!("WK_UP:LED {}", led_mode_name(LED_MODE.load(Ordering::Relaxed))),
+            );
         }
         PAGE_NET => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:NTP SYNC"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:NTP SYNC"));
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:SEND PING"));
         }
         PAGE_DIAG => {
             let on = DAC_ENABLED.load(Ordering::Relaxed);
-            let _ = core::fmt::write(&mut lb, format_args!("K1:DAC {}", if on { "ON" } else { "OFF" }));
-            if on { COLOR_GREEN } else { COLOR_YELLOW }
+            let _ = core::fmt::write(&mut k1, format_args!("K1:DAC {}", if on { "ON" } else { "OFF" }));
+            k1_col = if on { COLOR_GREEN } else { COLOR_YELLOW };
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:DAC STEP+"));
         }
         PAGE_IR => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:CLEAR IR"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:CLEAR STATS"));
+            let hold = IR_HOLD.load(Ordering::Relaxed);
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:HOLD {}", if hold { "ON" } else { "OFF" }));
+            wk_col = if hold { COLOR_YELLOW } else { COLOR_GREEN };
         }
         PAGE_BUZZ => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:BEEP 120ms"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:BEEP 120ms"));
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:BEEP 500ms"));
         }
         PAGE_ZH => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:COLOR"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:COLOR STYLE"));
+            let _ = core::fmt::write(
+                &mut wk,
+                format_args!("WK_UP:SAMPLE {}/2", ZH_SAMPLE.load(Ordering::Relaxed) + 1),
+            );
         }
         PAGE_IMG => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:NEXT IMG"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:NEXT IMG"));
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:PREV IMG"));
         }
         PAGE_PLAY => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:PLAY/PAUSE"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:PLAY/PAUSE"));
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:NEXT TRACK"));
         }
         PAGE_REC => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:REC/STOP"));
-            COLOR_YELLOW
+            let _ = core::fmt::write(&mut k1, format_args!("K1:REC/STOP"));
+            let _ = core::fmt::write(&mut wk, format_args!("WK_UP:PLAY LAST REC"));
         }
-        _ => {
-            let _ = core::fmt::write(&mut lb, format_args!("K1:--"));
-            COLOR_CYAN
-        }
-    };
-    lcd.show_string(96, 216, lb.as_str(), col, COLOR_BLACK);
+        _ => {}
+    }
+    lcd.show_string(96, 206, k1.as_str(), k1_col, COLOR_BLACK);
+    lcd.show_string(6, 222, wk.as_str(), wk_col, COLOR_BLACK);
 }
 
 fn show_led_row(lcd: &mut Lcd, y: u16, led_on: bool) {
     lcd.show_string(12, y, "RGB LED :", COLOR_CYAN, COLOR_BLACK);
+    lcd.fill_rect(120, y, 232, y + 15, COLOR_BLACK);
     if led_on {
-        lcd.show_string(120, y, "ON ", COLOR_GREEN, COLOR_BLACK);
+        let mut lb = LineBuf::new();
+        let _ = core::fmt::write(
+            &mut lb,
+            format_args!("ON {}", led_mode_name(LED_MODE.load(Ordering::Relaxed))),
+        );
+        lcd.show_string(120, y, lb.as_str(), COLOR_GREEN, COLOR_BLACK);
     } else {
         lcd.show_string(120, y, "OFF", COLOR_RED, COLOR_BLACK);
     }
@@ -1298,7 +1390,7 @@ fn update_net_dynamic(lcd: &mut Lcd, cfg: &NodeConfig) {
     show_net_ntp(lcd, cfg);
 }
 
-const DIAG_ROW_Y: [u16; 10] = [30, 48, 66, 84, 102, 120, 138, 156, 174, 192];
+const DIAG_ROW_Y: [u16; 10] = [26, 44, 62, 80, 98, 116, 134, 152, 170, 188];
 
 fn draw_diag_page(lcd: &mut Lcd) {
     let labels: [&str; 10] = [
@@ -1399,7 +1491,15 @@ const IR_ROW_Y: [u16; 8] = [34, 55, 76, 97, 118, 139, 160, 181];
 
 fn draw_ir_page(lcd: &mut Lcd) {
     lcd.show_string(12, IR_ROW_Y[0], "Remote  :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, IR_ROW_Y[0], "NEC 38kHz", COLOR_YELLOW, COLOR_BLACK);
+    let hold = IR_HOLD.load(Ordering::Relaxed);
+    lcd.fill_rect(120, IR_ROW_Y[0], 232, IR_ROW_Y[0] + 15, COLOR_BLACK);
+    lcd.show_string(
+        120,
+        IR_ROW_Y[0],
+        if hold { "HOLD (WK)" } else { "NEC 38kHz" },
+        COLOR_YELLOW,
+        COLOR_BLACK,
+    );
     lcd.show_string(12, IR_ROW_Y[1], "Address :", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(12, IR_ROW_Y[2], "Key Code:", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(12, IR_ROW_Y[3], "NEC Cmd :", COLOR_CYAN, COLOR_BLACK);
@@ -1407,7 +1507,7 @@ fn draw_ir_page(lcd: &mut Lcd) {
     lcd.show_string(12, IR_ROW_Y[5], "Repeat  :", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(12, IR_ROW_Y[6], "Frames  :", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(12, IR_ROW_Y[7], "Mapping :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, IR_ROW_Y[7], "PWR=LED U/D=PG", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(120, IR_ROW_Y[7], "VOL=+/ 1-8=PG", COLOR_YELLOW, COLOR_BLACK);
     update_ir_dynamic(lcd);
 }
 
@@ -1447,23 +1547,23 @@ fn update_ir_dynamic(lcd: &mut Lcd) {
 
 /// 页面 5: 蜂鸣器实验 (默认静音; 仅本页按遥控器 PLAY 短响 120ms)
 fn draw_buzz_page(lcd: &mut Lcd) {
-    const Y: [u16; 8] = [34, 55, 76, 97, 118, 139, 160, 181];
-    lcd.show_string(12, Y[0], "Buzzer  :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[0], "PB2 active hi", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[1], "Default :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[1], "OFF (muted)", COLOR_GREEN, COLOR_BLACK);
-    lcd.show_string(12, Y[2], "Trigger :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[2], "K1 / IR PLAY", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[3], "Page    :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[3], "this page only", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[4], "Length  :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[4], "120 ms (short)", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[5], "Retrig  :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[5], "ignored while on", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[6], "Enter   :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[6], "IR 6 / K0 K2", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(12, Y[7], "Safe    :", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(120, Y[7], "no auto beep", COLOR_GREEN, COLOR_BLACK);
+    const Y: [u16; 8] = [32, 53, 74, 95, 116, 137, 158, 179];
+    lcd.show_string(8, Y[0], "Buzzer  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[0], "PB2 active hi", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[1], "Default :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[1], "OFF (muted)", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(8, Y[2], "K1      :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[2], "Beep 120 ms", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[3], "WK_UP   :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[3], "Beep 500 ms", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[4], "IR PLAY :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[4], "Beep 120 ms", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[5], "Retrig  :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[5], "ignored on", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[6], "Page    :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[6], "this page only", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, Y[7], "Safe    :", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(96, Y[7], "no auto beep", COLOR_GREEN, COLOR_BLACK);
 }
 
 const ZH_ROW_Y: [u16; 8] = [28, 50, 72, 94, 116, 138, 160, 182];
@@ -1471,20 +1571,28 @@ const ZH_ROW_Y: [u16; 8] = [28, 50, 72, 94, 116, 138, 160, 182];
 /// 页面 7: 汉字显示实验 (UTF-8 / Unicode 16x16 点阵)
 fn draw_zh_page(lcd: &mut Lcd) {
     let style = ZH_STYLE.load(Ordering::Relaxed);
+    let sample = ZH_SAMPLE.load(Ordering::Relaxed) & 1;
     let c1 = if style == 0 { COLOR_YELLOW } else { COLOR_MAGENTA };
     let c2 = if style == 0 { COLOR_CYAN } else { COLOR_GREEN };
     lcd.show_string(8, ZH_ROW_Y[0], "Chinese Font Demo", c1, COLOR_BLACK);
     lcd.show_string(8, ZH_ROW_Y[1], "UTF-8 Unicode 16x16", c2, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[2], "正点原子 潘多拉", COLOR_GREEN, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[3], "STM32L475VE 开发板", COLOR_WHITE, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[4], "你好，世界！", COLOR_MAGENTA, COLOR_BLACK);
-    lcd.show_string(8, ZH_ROW_Y[5], "汉字显示测试 16x16", COLOR_CYAN, COLOR_BLACK);
     let (font_txt, font_col) = if font_zh::ready() {
         ("Font: OK", COLOR_GREEN)
     } else {
         ("Font: MISSING", COLOR_RED)
     };
-    lcd.show_string(8, ZH_ROW_Y[6], font_txt, font_col, COLOR_BLACK);
+    lcd.show_string(8, ZH_ROW_Y[2], font_txt, font_col, COLOR_BLACK);
+    if sample == 0 {
+        lcd.show_string(8, ZH_ROW_Y[3], "正点原子 潘多拉", COLOR_GREEN, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[4], "STM32L475VE 开发板", COLOR_WHITE, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[5], "你好，世界！", COLOR_MAGENTA, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[6], "汉字显示测试 16x16", COLOR_CYAN, COLOR_BLACK);
+    } else {
+        lcd.show_string(8, ZH_ROW_Y[3], "嵌入式系统开发", COLOR_GREEN, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[4], "潘多拉物联网节点", COLOR_WHITE, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[5], "中文点阵字库", COLOR_MAGENTA, COLOR_BLACK);
+        lcd.show_string(8, ZH_ROW_Y[6], "UTF-8 编码测试", COLOR_CYAN, COLOR_BLACK);
+    }
     lcd.show_string(
         8,
         ZH_ROW_Y[7],
@@ -1497,11 +1605,11 @@ fn draw_zh_page(lcd: &mut Lcd) {
 /// 页面 8: 图片显示实验占位画面 (实际 BMP/JPEG 由主循环异步从 TF 卡读取并满屏绘制)
 fn draw_img_page_wait(lcd: &mut Lcd) {
     let idx = IMG_INDEX.load(Ordering::Relaxed) as usize % IMG_PATHS.len();
-    lcd.show_string(8, 48, "Image Display Demo", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(8, 78, "Reading TF picture...", COLOR_CYAN, COLOR_BLACK);
-    lcd.show_string(8, 108, IMG_PATHS[idx], COLOR_WHITE, COLOR_BLACK);
-    lcd.show_string(8, 138, "240x240 BMP/JPEG", COLOR_YELLOW, COLOR_BLACK);
-    lcd.show_string(8, 168, "KEY1: Next image", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(8, 44, "Image Display Demo", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 74, "Reading TF picture...", COLOR_CYAN, COLOR_BLACK);
+    lcd.show_string(8, 104, IMG_PATHS[idx], COLOR_WHITE, COLOR_BLACK);
+    lcd.show_string(8, 134, "240x240 BMP/JPEG", COLOR_YELLOW, COLOR_BLACK);
+    lcd.show_string(8, 164, "K1:Next  WK_UP:Prev", COLOR_GREEN, COLOR_BLACK);
 }
 
 fn audio_time_str(frames: u32) -> LineBuf {
@@ -1609,13 +1717,13 @@ fn draw_rec_page(lcd: &mut Lcd) {
     lcd.show_string(8, 115, "Size :", COLOR_CYAN, COLOR_BLACK);
     lcd.show_string(8, 136, "Format: WAV 16bit 44.1k", COLOR_WHITE, COLOR_BLACK);
     lcd.show_string(8, 157, "Input : onboard MIC", COLOR_WHITE, COLOR_BLACK);
-    lcd.show_string(8, 178, "K1: Start / Stop & Save", COLOR_GREEN, COLOR_BLACK);
+    lcd.show_string(8, 178, "Max   : 120 seconds", COLOR_GREEN, COLOR_BLACK);
     draw_rec_dynamic(lcd);
 }
 
 fn draw_page(lcd: &mut Lcd, page: u8, info: &SysInfo, cfg: &NodeConfig, led_on: bool) {
-    // 清除内容区 (标题栏与页脚之间)
-    lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
+    // 清除内容区 (标题栏与页脚之间 y24..205)
+    lcd.fill_rect(0, 24, LCD_WIDTH - 1, 205, COLOR_BLACK);
     match page {
         PAGE_IMU => draw_imu_page_static(lcd, info.imu_ok, info.sd_ok),
         PAGE_SYS => draw_sys_page(lcd, info, led_on),
@@ -1898,7 +2006,7 @@ async fn show_image_page(
     draw_header(lcd, page, rtc);
     draw_footer(lcd, page);
     if !ok {
-        lcd.fill_rect(0, 24, LCD_WIDTH - 1, 209, COLOR_BLACK);
+        lcd.fill_rect(0, 24, LCD_WIDTH - 1, 205, COLOR_BLACK);
         lcd.show_string(12, 62, "Image display failed", COLOR_RED, COLOR_BLACK);
         lcd.show_string(12, 92, path, COLOR_YELLOW, COLOR_BLACK);
         lcd.show_string(12, 122, "Check TF card / PICTURE", COLOR_CYAN, COLOR_BLACK);
@@ -2449,18 +2557,20 @@ async fn main(sp: Spawner) {
             }
         }
 
-        // 读取 EXTI 按键事件 (key_task 已做 30ms 消抖)
+        // 读取 EXTI 按键事件 (key_task 已做 30ms 消抖) 与 WK_UP 事件
         let mut kev = KEY_EVENTS.swap(0, Ordering::Relaxed);
+        let wk = WKUP_COUNT.load(Ordering::Relaxed);
+        let mut wk_pressed = false;
+        if wk != last_wkup {
+            last_wkup = wk;
+            wk_pressed = true;
+        }
         if wake_suppress > 0 {
             wake_suppress -= 1;
             kev = 0;
+            wk_pressed = false;
         }
-        let mut activity = kev != 0;
-        let wk = WKUP_COUNT.load(Ordering::Relaxed);
-        if wk != last_wkup {
-            last_wkup = wk;
-            activity = true;
-        }
+        let mut activity = kev != 0 || wk_pressed;
         let page_before = page;
         let mut page_changed = false;
         let mut led_changed = false;
@@ -2485,11 +2595,13 @@ async fn main(sp: Spawner) {
                 PAGE_SYS => {
                     let now = !LED_ENABLED.load(Ordering::Relaxed);
                     LED_ENABLED.store(now, Ordering::Relaxed);
-                    if !now {
-                        red.set_high();
-                        green.set_high();
-                        blue.set_high();
-                    }
+                    apply_rgb(
+                        &mut red,
+                        &mut green,
+                        &mut blue,
+                        now,
+                        LED_MODE.load(Ordering::Relaxed),
+                    );
                     led_changed = true;
                     defmt::info!("KEY1: RGB LED -> {}", if now { "ON" } else { "OFF" });
                 }
@@ -2562,7 +2674,8 @@ async fn main(sp: Spawner) {
                         let _ = audio::send(audio::AudioCmd::StopRecord);
                         defmt::info!("KEY1: record stop/save");
                     } else if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
-                        defmt::warn!("KEY1: record ignored (audio busy)");
+                        let _ = audio::send(audio::AudioCmd::Stop);
+                        defmt::info!("KEY1: stop last recording playback");
                     } else if info.sd_ok {
                         if es8388::configure_record(&mut i2c) {
                             let _ = audio::send(audio::AudioCmd::StartRecord);
@@ -2572,6 +2685,123 @@ async fn main(sp: Spawner) {
                         }
                     } else {
                         defmt::warn!("KEY1: record ignored (TF not ready)");
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // WK_UP: 当前页面第二动作
+        if wk_pressed {
+            footer_changed = true;
+            match page {
+                PAGE_IMU => {
+                    let now = !IMU_SCALED.load(Ordering::Relaxed);
+                    IMU_SCALED.store(now, Ordering::Relaxed);
+                    defmt::info!("WK_UP: IMU units -> {}", if now { "SCALED" } else { "RAW" });
+                }
+                PAGE_SYS => {
+                    let m = (LED_MODE.load(Ordering::Relaxed) + 1) % 4;
+                    LED_MODE.store(m, Ordering::Relaxed);
+                    apply_rgb(
+                        &mut red,
+                        &mut green,
+                        &mut blue,
+                        LED_ENABLED.load(Ordering::Relaxed),
+                        m,
+                    );
+                    if page == PAGE_SYS {
+                        show_led_row(&mut lcd, 34 + 5 * 21, LED_ENABLED.load(Ordering::Relaxed));
+                    }
+                    defmt::info!("WK_UP: RGB mode -> {}", led_mode_name(m));
+                }
+                PAGE_NET => {
+                    if let Some(net) = net_stack.as_deref_mut() {
+                        if net.send(b"$PING\r\n") {
+                            net.poll();
+                            defmt::info!("WK_UP: TCP PING sent");
+                        } else {
+                            defmt::warn!("WK_UP: TCP PING ignored (not connected)");
+                        }
+                    } else {
+                        defmt::warn!("WK_UP: TCP PING ignored (network not ready)");
+                    }
+                }
+                PAGE_DIAG => {
+                    if DAC_ENABLED.load(Ordering::Relaxed) {
+                        let dv = (DAC_LAST.load(Ordering::Relaxed) + 512) & 0xFFF;
+                        dac.set(Value::Bit12Right(dv as u16));
+                        DAC_LAST.store(dv, Ordering::Relaxed);
+                        defmt::info!("WK_UP: DAC step -> {}", dv);
+                        if page == PAGE_DIAG {
+                            update_diag_dynamic(&mut lcd);
+                        }
+                    } else {
+                        defmt::warn!("WK_UP: DAC step ignored (DAC off)");
+                    }
+                }
+                PAGE_IR => {
+                    let hold = !IR_HOLD.load(Ordering::Relaxed);
+                    IR_HOLD.store(hold, Ordering::Relaxed);
+                    if page == PAGE_IR {
+                        lcd.fill_rect(120, IR_ROW_Y[0], 232, IR_ROW_Y[0] + 15, COLOR_BLACK);
+                        lcd.show_string(
+                            120,
+                            IR_ROW_Y[0],
+                            if hold { "HOLD (WK)" } else { "NEC 38kHz" },
+                            if hold { COLOR_YELLOW } else { COLOR_GREEN },
+                            COLOR_BLACK,
+                        );
+                        if !hold {
+                            update_ir_dynamic(&mut lcd);
+                        }
+                    }
+                    defmt::info!("WK_UP: IR hold -> {}", hold);
+                }
+                PAGE_BUZZ => {
+                    if trigger_beep_ms(500) {
+                        defmt::info!("WK_UP: BEEP 500ms");
+                    }
+                }
+                PAGE_ZH => {
+                    let sample = (ZH_SAMPLE.load(Ordering::Relaxed) + 1) & 1;
+                    ZH_SAMPLE.store(sample, Ordering::Relaxed);
+                    if page == PAGE_ZH {
+                        draw_zh_page(&mut lcd);
+                    }
+                    defmt::info!("WK_UP: ZH sample -> {}", sample as u32 + 1);
+                }
+                PAGE_IMG => {
+                    let len = IMG_PATHS.len() as u8;
+                    let idx = (IMG_INDEX.load(Ordering::Relaxed) + len - 1) % len;
+                    IMG_INDEX.store(idx, Ordering::Relaxed);
+                    img_load_needed = true;
+                    defmt::info!("WK_UP: prev image -> {}", idx as u32);
+                }
+                PAGE_PLAY => {
+                    let st = audio::state();
+                    if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
+                        let _ = audio::send(audio::AudioCmd::NextTrack);
+                        defmt::info!("WK_UP: next audio track");
+                    } else {
+                        defmt::warn!("WK_UP: next track ignored (not playing)");
+                    }
+                }
+                PAGE_REC => {
+                    let st = audio::state();
+                    if st == audio::STATE_RECORDING {
+                        defmt::warn!("WK_UP: play last ignored (recording)");
+                    } else if st == audio::STATE_PLAYING || st == audio::STATE_PAUSED {
+                        defmt::warn!("WK_UP: play last ignored (audio busy)");
+                    } else if info.sd_ok {
+                        if es8388::configure_playback(&mut i2c, AUDIO_VOLUME.load(Ordering::Relaxed)) {
+                            let _ = audio::send(audio::AudioCmd::StartPlayLastRecord);
+                            defmt::info!("WK_UP: play last recording");
+                        } else {
+                            defmt::warn!("WK_UP: ES8388 playback config failed");
+                        }
+                    } else {
+                        defmt::warn!("WK_UP: play last ignored (TF not ready)");
                     }
                 }
                 _ => {}
@@ -2596,11 +2826,13 @@ async fn main(sp: Spawner) {
                     // POWER: RGB 灯开关
                     let now = !LED_ENABLED.load(Ordering::Relaxed);
                     LED_ENABLED.store(now, Ordering::Relaxed);
-                    if !now {
-                        red.set_high();
-                        green.set_high();
-                        blue.set_high();
-                    }
+                    apply_rgb(
+                        &mut red,
+                        &mut green,
+                        &mut blue,
+                        now,
+                        LED_MODE.load(Ordering::Relaxed),
+                    );
                     led_changed = true;
                 }
                 98 | 34 => {
@@ -2673,11 +2905,8 @@ async fn main(sp: Spawner) {
         }
 
         if page_changed {
-            if page_before == PAGE_PLAY && page != PAGE_PLAY {
+            if (page_before == PAGE_PLAY || page_before == PAGE_REC) && page != page_before {
                 let _ = audio::send(audio::AudioCmd::Stop);
-            }
-            if page_before == PAGE_REC && page != PAGE_REC {
-                let _ = audio::send(audio::AudioCmd::StopRecord);
             }
             defmt::info!("page -> {}/{}", page + 1, PAGE_COUNT);
             show_header_page(&mut lcd, page);
@@ -2773,12 +3002,27 @@ async fn main(sp: Spawner) {
         if tick % 2 == 0 || page_changed {
         if let Some(d) = imu.read_all(&mut i2c) {
             if page == PAGE_IMU {
-                show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7}", d.accel_x));
-                show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7}", d.accel_y));
-                show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7}", d.accel_z));
-                show_value(&mut lcd, VALUE_X, 118, format_args!("{:>7}", d.gyro_x));
-                show_value(&mut lcd, VALUE_X, 140, format_args!("{:>7}", d.gyro_y));
-                show_value(&mut lcd, VALUE_X, 162, format_args!("{:>7}", d.gyro_z));
+                if IMU_SCALED.load(Ordering::Relaxed) {
+                    let ax = d.accel_x as i32 * 1000 / 16384;
+                    let ay = d.accel_y as i32 * 1000 / 16384;
+                    let az = d.accel_z as i32 * 1000 / 16384;
+                    let gx = d.gyro_x as i32 * 2000 / 32768;
+                    let gy = d.gyro_y as i32 * 2000 / 32768;
+                    let gz = d.gyro_z as i32 * 2000 / 32768;
+                    show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7} mg", ax));
+                    show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7} mg", ay));
+                    show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7} mg", az));
+                    show_value(&mut lcd, VALUE_X, 118, format_args!("{:>6} dps", gx));
+                    show_value(&mut lcd, VALUE_X, 140, format_args!("{:>6} dps", gy));
+                    show_value(&mut lcd, VALUE_X, 162, format_args!("{:>6} dps", gz));
+                } else {
+                    show_value(&mut lcd, VALUE_X, 52, format_args!("{:>7}", d.accel_x));
+                    show_value(&mut lcd, VALUE_X, 74, format_args!("{:>7}", d.accel_y));
+                    show_value(&mut lcd, VALUE_X, 96, format_args!("{:>7}", d.accel_z));
+                    show_value(&mut lcd, VALUE_X, 118, format_args!("{:>7}", d.gyro_x));
+                    show_value(&mut lcd, VALUE_X, 140, format_args!("{:>7}", d.gyro_y));
+                    show_value(&mut lcd, VALUE_X, 162, format_args!("{:>7}", d.gyro_z));
+                }
 
                 let t = d.temp_tenths_c();
                 let (sign, at) = if t < 0 { ("-", -t) } else { (" ", t) };
@@ -2913,7 +3157,9 @@ async fn main(sp: Spawner) {
             } else if page == PAGE_DIAG {
                 update_diag_dynamic(&mut lcd);
             } else if page == PAGE_IR {
-                update_ir_dynamic(&mut lcd);
+                if !IR_HOLD.load(Ordering::Relaxed) {
+                    update_ir_dynamic(&mut lcd);
+                }
             } else if page == PAGE_PLAY {
                 draw_play_dynamic(&mut lcd);
             } else if page == PAGE_REC {
@@ -3063,7 +3309,8 @@ async fn beep_task(mut beep: Output<'static>) {
         BEEP_SIGNAL.wait().await;
         BEEP_SIGNAL.reset();
         beep.set_high();
-        Timer::after(Duration::from_millis(120)).await;
+        let ms = BEEP_DURATION_MS.load(Ordering::Relaxed).clamp(10, 5000);
+        Timer::after(Duration::from_millis(ms as u64)).await;
         beep.set_low();
         BEEPING.store(false, Ordering::Release);
     }
