@@ -19,10 +19,23 @@ pub struct NodeConfig {
     pub standby_sec: u16,
     /// 显示时区偏移 (小时), RTC 内部保存 UTC; 默认 +8 (Asia/Shanghai)
     pub tz_offset_hours: i8,
+    /// DHCP Host Name option 12, 路由器侧显示的主机名
+    pub hostname: [u8; 64],
+    pub hostname_len: u8,
+    /// 可选 NTP 服务器 (IP 或域名); 留空则使用 DHCP option 42 下发的 NTP 服务器
+    pub ntp_server: [u8; 128],
+    pub ntp_server_len: u8,
 }
 
 impl NodeConfig {
     pub const fn new() -> Self {
+        let mut hostname = [0u8; 64];
+        let default_name = b"pandora";
+        let mut i = 0;
+        while i < default_name.len() {
+            hostname[i] = default_name[i];
+            i += 1;
+        }
         Self {
             ssid: [0; 33],
             ssid_len: 0,
@@ -35,6 +48,10 @@ impl NodeConfig {
             dns_len: 0,
             standby_sec: 20,
             tz_offset_hours: 8,
+            hostname,
+            hostname_len: default_name.len() as u8,
+            ntp_server: [0; 128],
+            ntp_server_len: 0,
         }
     }
 
@@ -52,6 +69,14 @@ impl NodeConfig {
 
     pub fn dns_server_str(&self) -> &str {
         core::str::from_utf8(&self.dns_server[..self.dns_len as usize]).unwrap_or("")
+    }
+
+    pub fn hostname_str(&self) -> &str {
+        core::str::from_utf8(&self.hostname[..self.hostname_len as usize]).unwrap_or("pandora")
+    }
+
+    pub fn ntp_server_str(&self) -> &str {
+        core::str::from_utf8(&self.ntp_server[..self.ntp_server_len as usize]).unwrap_or("")
     }
 
     pub fn valid(&self) -> bool {
@@ -155,6 +180,12 @@ impl NodeConfig {
         let mut dns_len = 0usize;
         let mut standby_sec: u16 = 20;
         let mut tz_offset_hours: i8 = 8;
+        let mut hostname = [0u8; 64];
+        let default_hostname = b"pandora";
+        let mut hostname_len = default_hostname.len();
+        hostname[..hostname_len].copy_from_slice(default_hostname);
+        let mut ntp_server = [0u8; 128];
+        let mut ntp_len = 0usize;
         let mut have_ssid = false;
         let mut have_pass = false;
         let mut have_host = false;
@@ -227,6 +258,25 @@ impl NodeConfig {
                     };
                     tz_offset_hours = v;
                 }
+                b"hostname" => {
+                    if val.is_empty() || val.len() > 63 {
+                        return false;
+                    }
+                    if !val.iter().all(|&c| {
+                        c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.'
+                    }) {
+                        return false;
+                    }
+                    hostname[..val.len()].copy_from_slice(val);
+                    hostname_len = val.len();
+                }
+                b"ntp_server" => {
+                    let Some(h) = Self::normalize_host(val) else {
+                        return false;
+                    };
+                    ntp_server[..h.len()].copy_from_slice(h);
+                    ntp_len = h.len();
+                }
                 _ => {}
             }
         }
@@ -245,6 +295,10 @@ impl NodeConfig {
         self.dns_len = dns_len as u8;
         self.standby_sec = standby_sec;
         self.tz_offset_hours = tz_offset_hours;
+        self.hostname = hostname;
+        self.hostname_len = hostname_len as u8;
+        self.ntp_server = ntp_server;
+        self.ntp_server_len = ntp_len as u8;
         true
     }
 }

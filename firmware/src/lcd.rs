@@ -32,6 +32,28 @@ pub const COLOR_GREEN: u16 = 0x07E0;
 pub const COLOR_YELLOW: u16 = 0xFFE0;
 pub const COLOR_CYAN: u16 = 0x07FF;
 pub const COLOR_MAGENTA: u16 = 0xF81F;
+/// 标题栏背景色: 柔和低饱和蓝灰 RGB565 (40,76,104)，替代刺眼的纯蓝
+pub const COLOR_HEADER_BG: u16 = 0x2A6D;
+
+/// 文本字符缓存: 直接映射表, 每项 4 字节压缩保存 (x, y, ch, fg_id, bg_id)
+/// 用于跳过未变化的 8x16 字符, 实现最小化 LCD 更新
+const CHAR_CACHE_SIZE: usize = 512;
+const COLOR_ID_UNKNOWN: u8 = 0xFF;
+
+fn color_id(color: u16) -> u8 {
+    match color {
+        COLOR_BLACK => 0,
+        COLOR_BLUE => 1,
+        COLOR_RED => 2,
+        COLOR_GREEN => 3,
+        COLOR_YELLOW => 4,
+        COLOR_CYAN => 5,
+        COLOR_WHITE => 6,
+        COLOR_MAGENTA => 7,
+        COLOR_HEADER_BG => 8,
+        _ => COLOR_ID_UNKNOWN,
+    }
+}
 
 pub struct Lcd {
     spi: Spi<'static, Blocking, Master>,
@@ -39,6 +61,7 @@ pub struct Lcd {
     cs: Output<'static>,
     rst: Output<'static>,
     bl: Output<'static>,
+    char_cache: [u32; CHAR_CACHE_SIZE],
 }
 
 impl Lcd {
@@ -53,7 +76,14 @@ impl Lcd {
         let bl = Output::new(bl, Level::Low, Speed::High);
         let dc = Output::new(dc, Level::High, Speed::VeryHigh);
         let cs = Output::new(cs, Level::High, Speed::VeryHigh);
-        Self { spi, dc, cs, rst, bl }
+        Self {
+            spi,
+            dc,
+            cs,
+            rst,
+            bl,
+            char_cache: [0; CHAR_CACHE_SIZE],
+        }
     }
 
     /// ST7789 初始化序列 (移植自 C 例程)
@@ -73,6 +103,8 @@ impl Lcd {
         self.write_cmd(0x11);
         Timer::after(Duration::from_millis(120)).await;
 
+        // 寄存器初始化表按列手工对齐, 避免 rustfmt 打乱注释与 Gamma 参数分组
+        #[rustfmt::skip]
         let cmds: &[(u8, &[u8])] = &[
             (0x36, &[0x00]),                        // Memory Data Access Control
             (0x3A, &[0x65]),                        // RGB 5-6-5
@@ -88,11 +120,11 @@ impl Lcd {
             (0xE0, &[                               // Positive Gamma
                 0xD0, 0x04, 0x0D, 0x11, 0x13, 0x2B, 0x3F, 0x54, 0x4C, 0x18, 0x0D, 0x0B, 0x1F,
                 0x23,
-            ][..]),
+            ]),
             (0xE1, &[                               // Negative Gamma
                 0xD0, 0x04, 0x0C, 0x11, 0x13, 0x2C, 0x3F, 0x44, 0x51, 0x2F, 0x1F, 0x1F, 0x20,
                 0x23,
-            ][..]),
+            ]),
             (0x21, &[]), // Display Inversion On
             (0x29, &[]), // Display On
         ];
@@ -167,8 +199,47 @@ impl Lcd {
         crate::wwdg_pet();
     }
 
+    fn char_cache_index(x: u16, y: u16) -> usize {
+        let h = ((x as usize >> 3).wrapping_mul(0x9E37_79B1))
+            ^ ((y as usize).wrapping_mul(0x85EB_CA6B));
+        (h ^ (h >> 16)) & (CHAR_CACHE_SIZE - 1)
+    }
+
+    fn pack_char_key(x: u16, y: u16, ch: u8, fg: u16, bg: u16) -> u32 {
+        let fg_id = color_id(fg);
+        let bg_id = color_id(bg);
+        if fg_id == COLOR_ID_UNKNOWN || bg_id == COLOR_ID_UNKNOWN {
+            return 0;
+        }
+        (x as u32 & 0xFF)
+            | ((y as u32 & 0xFF) << 8)
+            | ((ch as u32) << 16)
+            | ((fg_id as u32) << 24)
+            | ((bg_id as u32) << 28)
+    }
+
+    /// 矩形区域被覆盖后, 失效与其相交的所有字符缓存项
+    fn invalidate_char_cache_rect(&mut self, x0: u16, y0: u16, x1: u16, y1: u16) {
+        for entry in self.char_cache.iter_mut() {
+            let key = *entry;
+            if key == 0 {
+                continue;
+            }
+            let cx = (key & 0xFF) as u16;
+            let cy = ((key >> 8) & 0xFF) as u16;
+            if cx < x1.saturating_add(8)
+                && cx.saturating_add(8) > x0
+                && cy < y1.saturating_add(16)
+                && cy.saturating_add(16) > y0
+            {
+                *entry = 0;
+            }
+        }
+    }
+
     /// 填充矩形 (分块写入, 避免大缓冲区)
     pub fn fill_rect(&mut self, x0: u16, y0: u16, x1: u16, y1: u16, color: u16) {
+        self.invalidate_char_cache_rect(x0, y0, x1, y1);
         self.set_window(x0, y0, x1, y1);
         self.write_cmd(0x2C); // GRAM 写入
         let w = x1 - x0 + 1;
@@ -191,6 +262,11 @@ impl Lcd {
         if !(0x20..=0x7E).contains(&ch) || x + 8 > LCD_WIDTH || y + 16 > LCD_HEIGHT {
             return;
         }
+        let key = Self::pack_char_key(x, y, ch, fg, bg);
+        let slot = Self::char_cache_index(x, y);
+        if key != 0 && self.char_cache[slot] == key {
+            return; // 该字符单元内容完全未变, 跳过 SPI 写入
+        }
         let glyph = &FONT_1608[(ch - 0x20) as usize];
         self.set_window(x, y, x + 7, y + 15);
         self.write_cmd(0x2C); // GRAM 写入
@@ -202,6 +278,9 @@ impl Lcd {
             }
         }
         self.write_pixels(&pixels);
+        if key != 0 {
+            self.char_cache[slot] = key;
+        }
     }
 
     /// 显示 ASCII 字符串, 逐字符推进 (对应官方 LCD_ShowString, 16 像素高字体)

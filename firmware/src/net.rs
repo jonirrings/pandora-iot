@@ -7,11 +7,11 @@ use core::cell::UnsafeCell;
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet, SocketStorage};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
-use smoltcp::socket::{dhcpv4, dns, tcp};
+use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{
-    DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address,
-    Ipv6Cidr,
+    DhcpOption, DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, Ipv4Address,
+    Ipv6Address, Ipv6Cidr,
 };
 use static_cell::StaticCell;
 
@@ -24,6 +24,27 @@ const TCP_TX_SIZE: usize = 1024;
 
 const DNS_TRY_AAAA: u8 = 1;
 const DNS_TRY_A: u8 = 2;
+
+/// 时间同步来源 (供 UI 显示)
+pub const TIME_SRC_NONE: u8 = 0;
+pub const TIME_SRC_TCP: u8 = 2;
+pub const TIME_SRC_NTP: u8 = 3;
+
+/// NTP 同步状态
+pub const NTP_ST_NONE: u8 = 0; // 无可用服务器
+pub const NTP_ST_WAIT: u8 = 1; // 等待地址/DNS/首次同步
+pub const NTP_ST_SYNCING: u8 = 2;
+pub const NTP_ST_OK: u8 = 3;
+pub const NTP_ST_FAIL: u8 = 4;
+
+/// NTP 服务器来源
+pub const NTP_SRC_NONE: u8 = 0;
+pub const NTP_SRC_DHCP: u8 = 1;
+pub const NTP_SRC_CFG: u8 = 2;
+pub const NTP_SRC_DEFAULT: u8 = 3;
+
+/// DHCP 参数请求列表: subnet(1), router(3), dns(6), domain(15), NTP(42)
+static DHCP_PARAM_REQ: [u8; 5] = [1, 3, 6, 15, 42];
 
 struct Global<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Global<T> {}
@@ -175,10 +196,17 @@ impl Device for WicedDevice {
 }
 
 static NET_CELL: StaticCell<NetStack> = StaticCell::new();
-static SOCKET_STORAGE: StaticCell<[SocketStorage<'static>; 3]> = StaticCell::new();
+static DHCP_HOSTNAME_BUF: StaticCell<[u8; 64]> = StaticCell::new();
+static DHCP_OPTIONS: StaticCell<[DhcpOption<'static>; 1]> = StaticCell::new();
+static DHCP_RX_BUF: StaticCell<[u8; 600]> = StaticCell::new();
+static SOCKET_STORAGE: StaticCell<[SocketStorage<'static>; 4]> = StaticCell::new();
 static TCP_RX_BUF: StaticCell<[u8; TCP_RX_SIZE]> = StaticCell::new();
 static TCP_TX_BUF: StaticCell<[u8; TCP_TX_SIZE]> = StaticCell::new();
 static DNS_QUERIES: StaticCell<[Option<dns::DnsQuery>; 1]> = StaticCell::new();
+static NTP_RX_META: StaticCell<[udp::PacketMetadata; 1]> = StaticCell::new();
+static NTP_RX_DATA: StaticCell<[u8; 64]> = StaticCell::new();
+static NTP_TX_META: StaticCell<[udp::PacketMetadata; 1]> = StaticCell::new();
+static NTP_TX_DATA: StaticCell<[u8; 64]> = StaticCell::new();
 
 pub fn now_ms() -> u64 {
     (embassy_time::Instant::now().as_ticks() / (embassy_time::TICK_HZ / 1000)) as u64
@@ -365,6 +393,7 @@ pub struct NetStack {
     dhcp_handle: SocketHandle,
     tcp_handle: SocketHandle,
     dns_handle: SocketHandle,
+    ntp_handle: SocketHandle,
 
     host: [u8; 128],
     host_len: u8,
@@ -393,6 +422,25 @@ pub struct NetStack {
     dns_next_try_ms: u64,
     dns_skip_v6: bool,
     dns_have_v4: bool,
+    dns_for_ntp: bool,
+
+    // NTP / 时间同步
+    ntp_manual: bool,
+    ntp_manual_ip: Option<IpAddress>,
+    ntp_host: [u8; 128],
+    ntp_host_len: u8,
+    ntp_resolved_ip: Option<IpAddress>,
+    ntp_dns_next_ms: u64,
+    ntp_dhcp: Option<Ipv4Address>,
+    ntp_active: Option<IpAddress>,
+    ntp_active_src: u8,
+    ntp_state: u8,
+    ntp_inflight: bool,
+    ntp_sent_ms: u64,
+    ntp_last_ok_ms: u64,
+    ntp_last_ok_epoch: i64,
+    ntp_next_try_ms: u64,
+    ntp_manual_request: bool,
 
     last_connect_ms: u64,
     tcp_connect_pending: bool,
@@ -402,6 +450,7 @@ pub struct NetStack {
     rx_line: [u8; 96],
     rx_line_len: u8,
     time_sync_utc: Option<i64>,
+    time_sync_src: u8,
 }
 
 fn csum_add(sum: &mut u32, data: &[u8]) {
@@ -506,11 +555,28 @@ impl NetStack {
         server_port: u16,
         dns_override: &str,
         seed: u64,
+        hostname: &str,
+        ntp_server_cfg: &str,
     ) -> &'static mut NetStack {
-        let storage = SOCKET_STORAGE.init([SocketStorage::EMPTY; 3]);
+        let storage = SOCKET_STORAGE.init([SocketStorage::EMPTY; 4]);
         let mut sockets = SocketSet::new(&mut storage[..]);
 
-        let dhcp_handle = sockets.add(dhcpv4::Socket::new());
+        // DHCP option 12 (Host Name): 让路由器侧显示设备主机名
+        let hname_len = hostname.len().min(63);
+        let hname_buf = DHCP_HOSTNAME_BUF.init([0u8; 64]);
+        hname_buf[..hname_len].copy_from_slice(&hostname.as_bytes()[..hname_len]);
+        let hname: &'static [u8] = &hname_buf[..hname_len];
+        let dhcp_options = DHCP_OPTIONS.init([DhcpOption {
+            kind: 12, // Host Name
+            data: hname,
+        }]);
+        let mut dhcp_socket = dhcpv4::Socket::new();
+        dhcp_socket.set_outgoing_options(dhcp_options);
+        dhcp_socket.set_parameter_request_list(&DHCP_PARAM_REQ);
+        let dhcp_rx = DHCP_RX_BUF.init([0u8; 600]);
+        dhcp_socket.set_receive_packet_buffer(&mut dhcp_rx[..]);
+        let dhcp_handle = sockets.add(dhcp_socket);
+        defmt::info!("NET DHCP hostname option: {}", hostname);
 
         let rx_buf = &mut TCP_RX_BUF.init([0u8; TCP_RX_SIZE])[..];
         let tx_buf = &mut TCP_TX_BUF.init([0u8; TCP_TX_SIZE])[..];
@@ -523,6 +589,18 @@ impl NetStack {
 
         let queries = &mut DNS_QUERIES.init([None])[..];
         let dns_handle = sockets.add(dns::Socket::new(&[], queries));
+
+        // NTP UDP socket: 本地端口 12345, 服务器端口 123
+        let ntp_rx_meta = NTP_RX_META.init([udp::PacketMetadata::EMPTY; 1]);
+        let ntp_rx_data = NTP_RX_DATA.init([0u8; 64]);
+        let ntp_tx_meta = NTP_TX_META.init([udp::PacketMetadata::EMPTY; 1]);
+        let ntp_tx_data = NTP_TX_DATA.init([0u8; 64]);
+        let mut ntp_socket = udp::Socket::new(
+            udp::PacketBuffer::new(&mut ntp_rx_meta[..], &mut ntp_rx_data[..]),
+            udp::PacketBuffer::new(&mut ntp_tx_meta[..], &mut ntp_tx_data[..]),
+        );
+        let _ = ntp_socket.bind(12345u16);
+        let ntp_handle = sockets.add(ntp_socket);
 
         let mut device = WicedDevice {
             rx_buf: [0; MAX_FRAME],
@@ -552,6 +630,29 @@ impl NetStack {
 
         let target_ip = parse_ip_literal(host_str);
         let manual_dns = parse_ip_literal(dns_override);
+
+        let mut ntp_manual = false;
+        let mut ntp_manual_ip = None;
+        let mut ntp_host = [0u8; 128];
+        let mut ntp_host_len = 0usize;
+        if !ntp_server_cfg.is_empty() {
+            ntp_manual = true;
+            if let Some(ip) = parse_ip_literal(ntp_server_cfg) {
+                ntp_manual_ip = Some(ip);
+                defmt::info!("NET NTP manual (literal): {}", ntp_server_cfg);
+            } else {
+                let n = ntp_server_cfg.len().min(127);
+                ntp_host[..n].copy_from_slice(&ntp_server_cfg.as_bytes()[..n]);
+                ntp_host_len = n;
+                defmt::info!("NET NTP manual hostname: {} (DNS needed)", ntp_server_cfg);
+            }
+        } else {
+            // 未配置手动服务器: 优先 DHCP option 42，未下发时回退到公共 NTP 服务器
+            let default_ntp = b"ntp.aliyun.com";
+            ntp_host[..default_ntp.len()].copy_from_slice(default_ntp);
+            ntp_host_len = default_ntp.len();
+            defmt::info!("NET NTP server: DHCP option 42 / fallback ntp.aliyun.com");
+        }
 
         if let Some(t) = target_ip {
             let (oct, v6) = format_ip_for_log(t);
@@ -586,6 +687,7 @@ impl NetStack {
             dhcp_handle,
             tcp_handle,
             dns_handle,
+            ntp_handle,
             host: host_arr,
             host_len: hl as u8,
             server_port,
@@ -609,6 +711,23 @@ impl NetStack {
             dns_next_try_ms: 0,
             dns_skip_v6: false,
             dns_have_v4: false,
+            dns_for_ntp: false,
+            ntp_manual,
+            ntp_manual_ip,
+            ntp_host,
+            ntp_host_len: ntp_host_len as u8,
+            ntp_resolved_ip: None,
+            ntp_dns_next_ms: 0,
+            ntp_dhcp: None,
+            ntp_active: None,
+            ntp_active_src: NTP_SRC_NONE,
+            ntp_state: NTP_ST_NONE,
+            ntp_inflight: false,
+            ntp_sent_ms: 0,
+            ntp_last_ok_ms: 0,
+            ntp_last_ok_epoch: 0,
+            ntp_next_try_ms: 0,
+            ntp_manual_request: false,
             last_connect_ms: 0,
             tcp_connect_pending: false,
             had_dhcp: false,
@@ -616,6 +735,7 @@ impl NetStack {
             rx_line: [0u8; 96],
             rx_line_len: 0,
             time_sync_utc: None,
+            time_sync_src: TIME_SRC_NONE,
         };
         NET_CELL.init(net)
     }
@@ -624,7 +744,14 @@ impl NetStack {
         core::str::from_utf8(&self.host[..self.host_len as usize]).unwrap_or("")
     }
 
-    fn apply_dhcp(&mut self, ip: [u8; 4], prefix: u8, router: Option<[u8; 4]>, dns: Option<[u8; 4]>) {
+    fn apply_dhcp(
+        &mut self,
+        ip: [u8; 4],
+        prefix: u8,
+        router: Option<[u8; 4]>,
+        dns: Option<[u8; 4]>,
+        ntp_dhcp: Option<Ipv4Address>,
+    ) {
         let ipv4 = Ipv4Address::from_octets(ip);
         let cidr = IpCidr::new(IpAddress::Ipv4(ipv4), prefix);
         self.iface.update_ip_addrs(|addrs| {
@@ -654,6 +781,18 @@ impl NetStack {
             defmt::info!("NET DHCP DNS: {}.{}.{}.{}", d[0], d[1], d[2], d[3]);
         } else {
             defmt::info!("NET DHCP DNS: none");
+        }
+        if let Some(n) = ntp_dhcp {
+            if self.ntp_dhcp != Some(n) {
+                self.ntp_dhcp = Some(n);
+                let o = n.octets();
+                defmt::info!(
+                    "NET DHCP NTP server: {}.{}.{}.{} (option 42)",
+                    o[0], o[1], o[2], o[3]
+                );
+            }
+        } else if self.ntp_dhcp.is_none() {
+            defmt::info!("NET DHCP NTP server: none (no option 42)");
         }
     }
 
@@ -764,6 +903,7 @@ impl NetStack {
             Ok(h) => {
                 self.dns_inflight = Some(h);
                 self.dns_inflight_v6 = try_v6;
+                self.dns_for_ntp = false;
                 self.dns_start_ms = now_ms;
                 if try_v6 {
                     defmt::info!("NET DNS AAAA query: {}", host_str);
@@ -778,67 +918,290 @@ impl NetStack {
         }
     }
 
-    fn poll_dns(&mut self, now_ms: u64) {
-        if self.target_ip.is_some() {
+    fn start_ntp_dns_query(&mut self, now_ms: u64) {
+        if self.dns_inflight.is_some() || self.active_dns.is_none() {
             return;
         }
-        if self.active_dns.is_none() {
+        if self.ntp_host_len == 0 || self.ntp_resolved_ip.is_some() {
             return;
         }
-        if self.dns_inflight.is_none() {
-            self.start_dns_query(now_ms);
+        if !self.ntp_manual && self.ntp_dhcp.is_some() {
             return;
         }
-        let handle = self.dns_inflight.unwrap();
-        let res = {
-            let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
-            sock.get_query_result(handle)
+        if now_ms < self.ntp_dns_next_ms {
+            return;
+        }
+        if !self.dhcp_done && self.manual_dns.is_none() {
+            return;
+        }
+        let hl = self.ntp_host_len as usize;
+        let mut hbuf = [0u8; 128];
+        hbuf[..hl].copy_from_slice(&self.ntp_host[..hl]);
+        let Ok(host_str) = core::str::from_utf8(&hbuf[..hl]) else {
+            self.ntp_dns_next_ms = now_ms + 5000;
+            return;
         };
-        match res {
-            Err(dns::GetQueryResultError::Pending) => {
-                if now_ms.saturating_sub(self.dns_start_ms) > 5000 {
-                    let _ = {
-                        let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
-                        sock.cancel_query(handle)
-                    };
+        let qres = {
+            let Self {
+                sockets,
+                iface,
+                dns_handle,
+                ..
+            } = self;
+            let sock = sockets.get_mut::<dns::Socket>(*dns_handle);
+            sock.start_query(iface.context(), host_str, DnsQueryType::A)
+        };
+        match qres {
+            Ok(h) => {
+                self.dns_inflight = Some(h);
+                self.dns_inflight_v6 = false;
+                self.dns_for_ntp = true;
+                self.dns_start_ms = now_ms;
+                defmt::info!("NET NTP DNS A query: {}", host_str);
+            }
+            Err(_) => {
+                self.ntp_dns_next_ms = now_ms + 5000;
+                defmt::warn!("NET NTP DNS start_query failed");
+            }
+        }
+    }
+
+    fn poll_dns(&mut self, now_ms: u64) {
+        if let Some(handle) = self.dns_inflight {
+            let res = {
+                let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
+                sock.get_query_result(handle)
+            };
+            match res {
+                Err(dns::GetQueryResultError::Pending) => {
+                    if now_ms.saturating_sub(self.dns_start_ms) > 5000 {
+                        let _ = {
+                            let sock = self.sockets.get_mut::<dns::Socket>(self.dns_handle);
+                            sock.cancel_query(handle)
+                        };
+                        self.dns_inflight = None;
+                        if self.dns_for_ntp {
+                            self.ntp_dns_next_ms = now_ms + 5000;
+                            defmt::warn!("NET NTP DNS timeout");
+                        } else if self.dns_inflight_v6 {
+                            self.dns_skip_v6 = true;
+                            self.dns_next_try_ms = now_ms;
+                        } else {
+                            self.dns_next_try_ms = now_ms + 2000;
+                        }
+                    }
+                }
+                Err(dns::GetQueryResultError::Failed) => {
                     self.dns_inflight = None;
-                    if self.dns_inflight_v6 {
+                    if self.dns_for_ntp {
+                        self.ntp_dns_next_ms = now_ms + 5000;
+                        defmt::warn!("NET NTP DNS failed");
+                    } else if self.dns_inflight_v6 {
                         self.dns_skip_v6 = true;
                         self.dns_next_try_ms = now_ms;
                     } else {
                         self.dns_next_try_ms = now_ms + 2000;
+                        self.dns_have_v4 = true;
+                    }
+                }
+                Ok(addrs) => {
+                    self.dns_inflight = None;
+                    let first = addrs.first().copied();
+                    if self.dns_for_ntp {
+                        if let Some(ip) = first {
+                            self.ntp_resolved_ip = Some(ip);
+                            self.ntp_dns_next_ms = 0;
+                            let (oct, v6) = format_ip_for_log(ip);
+                            if v6 {
+                                defmt::info!("NET NTP DNS resolved -> IPv6 {=[u8]:#x}", &oct[..]);
+                            } else {
+                                defmt::info!(
+                                    "NET NTP DNS resolved -> IPv4 {}.{}.{}.{}",
+                                    oct[0], oct[1], oct[2], oct[3]
+                                );
+                            }
+                        } else {
+                            self.ntp_dns_next_ms = now_ms + 5000;
+                        }
+                    } else if let Some(ip) = first {
+                        self.target_ip = Some(ip);
+                        let (oct, v6) = format_ip_for_log(ip);
+                        if v6 {
+                            defmt::info!("NET DNS resolved -> IPv6 {=[u8]:#x}", &oct[..]);
+                        } else {
+                            defmt::info!(
+                                "NET DNS resolved -> IPv4 {}.{}.{}.{}",
+                                oct[0], oct[1], oct[2], oct[3]
+                            );
+                        }
+                    } else if self.dns_inflight_v6 {
+                        self.dns_skip_v6 = true;
+                        self.dns_next_try_ms = now_ms;
+                    } else {
+                        self.dns_next_try_ms = now_ms + 2000;
+                        self.dns_have_v4 = true;
                     }
                 }
             }
-            Err(dns::GetQueryResultError::Failed) => {
-                self.dns_inflight = None;
-                if self.dns_inflight_v6 {
-                    self.dns_skip_v6 = true;
-                    self.dns_next_try_ms = now_ms;
-                } else {
-                    self.dns_next_try_ms = now_ms + 2000;
-                    self.dns_have_v4 = true;
-                }
+            return;
+        }
+        if self.target_ip.is_none() {
+            if self.active_dns.is_some() {
+                self.start_dns_query(now_ms);
             }
-            Ok(addrs) => {
-                self.dns_inflight = None;
-                if let Some(ip) = addrs.first().copied() {
-                    self.target_ip = Some(ip);
+            return;
+        }
+        // 目标地址已确定后，如果配置了 NTP 域名则继续解析 NTP 服务器
+        if self.ntp_host_len > 0 && self.ntp_resolved_ip.is_none() {
+            self.start_ntp_dns_query(now_ms);
+        }
+    }
+
+    fn update_ntp_server(&mut self) {
+        let desired = if self.ntp_manual {
+            self.ntp_manual_ip.or(self.ntp_resolved_ip)
+        } else if let Some(d) = self.ntp_dhcp {
+            Some(IpAddress::Ipv4(d))
+        } else if self.ntp_host_len > 0 {
+            self.ntp_resolved_ip
+        } else {
+            None
+        };
+        let src = if desired.is_some() {
+            if self.ntp_manual {
+                NTP_SRC_CFG
+            } else if self.ntp_dhcp.is_some() {
+                NTP_SRC_DHCP
+            } else {
+                NTP_SRC_DEFAULT
+            }
+        } else {
+            NTP_SRC_NONE
+        };
+        if desired != self.ntp_active || src != self.ntp_active_src {
+            let changed = desired != self.ntp_active;
+            self.ntp_active = desired;
+            self.ntp_active_src = src;
+            if changed {
+                self.ntp_inflight = false;
+                self.ntp_next_try_ms = 0;
+                if let Some(ip) = desired {
                     let (oct, v6) = format_ip_for_log(ip);
+                    let label = match src {
+                        NTP_SRC_CFG => "CFG",
+                        NTP_SRC_DHCP => "DHCP",
+                        _ => "DEFAULT",
+                    };
                     if v6 {
-                        defmt::info!("NET DNS resolved -> IPv6 {=[u8]:#x}", &oct[..]);
+                        defmt::info!("NET NTP active: {} IPv6 {=[u8]:#x}", label, &oct[..]);
                     } else {
                         defmt::info!(
-                            "NET DNS resolved -> IPv4 {}.{}.{}.{}",
+                            "NET NTP active: {} IPv4 {}.{}.{}.{}",
+                            label,
+                            oct[0],
+                            oct[1],
+                            oct[2],
+                            oct[3]
+                        );
+                    }
+                } else {
+                    defmt::info!("NET NTP active: none");
+                }
+                self.ntp_state = if desired.is_some() { NTP_ST_WAIT } else { NTP_ST_NONE };
+            }
+        }
+        let waiting_host = if self.ntp_manual {
+            self.ntp_manual_ip.is_none() && self.ntp_resolved_ip.is_none()
+        } else {
+            self.ntp_dhcp.is_none() && self.ntp_host_len > 0 && self.ntp_resolved_ip.is_none()
+        };
+        if waiting_host {
+            self.ntp_state = NTP_ST_WAIT;
+        } else if self.ntp_active.is_none() {
+            if self.ntp_state != NTP_ST_NONE {
+                self.ntp_state = NTP_ST_NONE;
+            }
+        } else if !self.ntp_inflight && self.ntp_state != NTP_ST_OK && self.ntp_state != NTP_ST_FAIL {
+            self.ntp_state = NTP_ST_WAIT;
+        }
+    }
+
+    fn poll_ntp(&mut self, now_ms: u64) {
+        loop {
+            let mut buf = [0u8; 48];
+            let res = {
+                let sock = self.sockets.get_mut::<udp::Socket>(self.ntp_handle);
+                sock.recv_slice(&mut buf)
+            };
+            let Ok((n, meta)) = res else { break };
+            if n >= 48 && (buf[0] & 0x07) == 4 && buf[1] != 0 {
+                let secs = u32::from_be_bytes([buf[40], buf[41], buf[42], buf[43]]);
+                if secs >= 2_208_988_800 {
+                    let epoch = (secs - 2_208_988_800) as i64;
+                    self.ntp_inflight = false;
+                    self.ntp_last_ok_ms = now_ms;
+                    self.ntp_last_ok_epoch = epoch;
+                    self.ntp_next_try_ms = now_ms + 3_600_000;
+                    self.ntp_state = NTP_ST_OK;
+                    self.time_sync_utc = Some(epoch);
+                    self.time_sync_src = TIME_SRC_NTP;
+                    let _ = meta;
+                    defmt::info!("NET NTP sync OK: epoch={}", epoch);
+                }
+            }
+        }
+
+        if self.ntp_inflight && now_ms.saturating_sub(self.ntp_sent_ms) > 3000 {
+            self.ntp_inflight = false;
+            self.ntp_state = NTP_ST_FAIL;
+            self.ntp_next_try_ms = now_ms + 10_000;
+            defmt::warn!("NET NTP timeout");
+        }
+
+        self.update_ntp_server();
+        let Some(server) = self.ntp_active else {
+            return;
+        };
+        let source_ready = match server {
+            IpAddress::Ipv4(_) => self.dhcp_done,
+            IpAddress::Ipv6(_) => self.local_ipv6.is_some(),
+        };
+        if !source_ready {
+            return;
+        }
+        let periodic_due = if self.ntp_last_ok_ms == 0 {
+            true
+        } else {
+            now_ms.saturating_sub(self.ntp_last_ok_ms) >= 3_600_000
+        };
+        if !self.ntp_inflight
+            && (self.ntp_manual_request || (periodic_due && now_ms >= self.ntp_next_try_ms))
+        {
+            let mut req = [0u8; 48];
+            req[0] = 0x1B; // LI=0, VN=3, Mode=3 (client)
+            let res = {
+                let sock = self.sockets.get_mut::<udp::Socket>(self.ntp_handle);
+                sock.send_slice(&req, (server, 123u16))
+            };
+            match res {
+                Ok(()) => {
+                    self.ntp_inflight = true;
+                    self.ntp_sent_ms = now_ms;
+                    self.ntp_state = NTP_ST_SYNCING;
+                    self.ntp_manual_request = false;
+                    let (oct, v6) = format_ip_for_log(server);
+                    if v6 {
+                        defmt::info!("NET NTP query -> [IPv6 {=[u8]:#x}]:123", &oct[..]);
+                    } else {
+                        defmt::info!(
+                            "NET NTP query -> {}.{}.{}.{}:123",
                             oct[0], oct[1], oct[2], oct[3]
                         );
                     }
-                } else if self.dns_inflight_v6 {
-                    self.dns_skip_v6 = true;
-                    self.dns_next_try_ms = now_ms;
-                } else {
-                    self.dns_next_try_ms = now_ms + 2000;
-                    self.dns_have_v4 = true;
+                }
+                Err(_) => {
+                    self.ntp_next_try_ms = now_ms + 1000;
+                    defmt::warn!("NET NTP send failed");
                 }
             }
         }
@@ -887,7 +1250,13 @@ impl NetStack {
         }
 
         if !self.dhcp_done {
-            let mut cfg: Option<([u8; 4], u8, Option<[u8; 4]>, Option<[u8; 4]>)> = None;
+            let mut cfg: Option<(
+                [u8; 4],
+                u8,
+                Option<[u8; 4]>,
+                Option<[u8; 4]>,
+                Option<Ipv4Address>,
+            )> = None;
             {
                 let sock = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp_handle);
                 if let Some(ev) = sock.poll() {
@@ -897,7 +1266,25 @@ impl NetStack {
                             let prefix = c.address.prefix_len();
                             let gw = c.router.map(|r| r.octets());
                             let dns = c.dns_servers.first().map(|d| d.octets());
-                            cfg = Some((addr, prefix, gw, dns));
+                            let mut ntp_dhcp = None;
+                            if let Some(pkt) = c.packet {
+                                for opt in pkt.options() {
+                                    if opt.kind == 42 && opt.data.len() >= 4 {
+                                        for chunk in opt.data.chunks_exact(4) {
+                                            let o = [chunk[0], chunk[1], chunk[2], chunk[3]];
+                                            if o != [0, 0, 0, 0] && o != [255, 255, 255, 255] {
+                                                ntp_dhcp =
+                                                    Some(Ipv4Address::from_octets(o));
+                                                break;
+                                            }
+                                        }
+                                        if ntp_dhcp.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            cfg = Some((addr, prefix, gw, dns, ntp_dhcp));
                         }
                         dhcpv4::Event::Deconfigured => {
                             if self.had_dhcp {
@@ -908,13 +1295,14 @@ impl NetStack {
                     }
                 }
             }
-            if let Some((ip, prefix, gw, dns)) = cfg {
-                self.apply_dhcp(ip, prefix, gw, dns);
+            if let Some((ip, prefix, gw, dns, ntp_dhcp)) = cfg {
+                self.apply_dhcp(ip, prefix, gw, dns, ntp_dhcp);
             }
         }
 
         self.refresh_dns_server();
         self.poll_dns(now_ms);
+        self.poll_ntp(now_ms);
 
         // 目标地址确定后连 TCP 服务器
         if let Some(target) = self.target_ip {
@@ -996,6 +1384,8 @@ impl NetStack {
         if connected {
             self.poll_tcp_rx();
         }
+        // 把 NTP UDP 请求/应答和 TCP 数据尽快发出
+        self.iface.poll(now, &mut self.device, &mut self.sockets);
     }
 
     pub fn is_tcp_connected(&self) -> bool {
@@ -1054,6 +1444,7 @@ impl NetStack {
                     if let Some(rest) = line.strip_prefix(b"$TIME,") {
                         if let Some(v) = parse_i64_ascii(rest) {
                             self.time_sync_utc = Some(v);
+                            self.time_sync_src = TIME_SRC_TCP;
                             defmt::info!("NET TIME rx: {} (UTC epoch)", v);
                         }
                     }
@@ -1069,9 +1460,36 @@ impl NetStack {
         }
     }
 
-    /// 取出最近一次服务器下发的时间戳 (Unix UTC 秒)
-    pub fn take_time_sync(&mut self) -> Option<i64> {
-        self.time_sync_utc.take()
+    /// 取出最近一次同步得到的时间戳 (Unix UTC 秒, 来源 TIME_SRC_*)
+    pub fn take_time_sync(&mut self) -> Option<(i64, u8)> {
+        self.time_sync_utc
+            .take()
+            .map(|epoch| (epoch, self.time_sync_src))
+    }
+
+    /// 立即触发一次 NTP 对时 (供页面 KEY1 调用)
+    pub fn request_ntp_sync(&mut self) {
+        self.ntp_manual_request = true;
+        self.ntp_next_try_ms = 0;
+        if self.ntp_state == NTP_ST_OK {
+            self.ntp_state = NTP_ST_WAIT;
+        }
+    }
+
+    pub fn ntp_state(&self) -> u8 {
+        self.ntp_state
+    }
+
+    pub fn ntp_source(&self) -> u8 {
+        self.ntp_active_src
+    }
+
+    /// 当前选中的 NTP 服务器地址: (is_ipv6, 16 字节地址)
+    pub fn ntp_server_info(&self) -> Option<(bool, [u8; 16])> {
+        self.ntp_active.map(|ip| {
+            let (oct, v6) = format_ip_for_log(ip);
+            (v6, oct)
+        })
     }
 
     /// 向 TCP 服务器发送一段数据 (需随后调用 poll 实际发出)

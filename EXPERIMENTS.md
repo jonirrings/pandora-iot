@@ -22,7 +22,7 @@
 | 0-1 | Template 工程模板-新建工程 | ➖ | Rust/Embassy 工程无需 |
 | 0-2 | Template 工程模板-调试 | ➖ | 使用 probe-rs + defmt |
 | 0-3 | Template 工程模板-CubeMX | ➖ | 不使用 CubeMX |
-| 1 | 跑马灯 (RGB) | ✅ | PE7/PE8/PE9 共阳 RGB；启动轮换、主循环、待机 2s 慢闪 15ms |
+| 1 | 跑马灯 (RGB) | ✅ | PE7/PE8/PE9 共阳 RGB；启动 4Hz 轮换，初始化后 1Hz 短闪 (250ms)，待机 2s 慢闪 15ms |
 | 2 | 蜂鸣器 | ✅ | PB2 有源蜂鸣器；默认静音，仅第 6 页遥控 PLAY 响 120ms |
 | 3 | 按键输入 | ✅ | KEY0/KEY1/KEY2 + EXTI 中断，翻页与 RGB 开关 |
 | 4 | 串口通讯 | ✅ | USART1 TX (PA9) 115200 8N1：`$IMU` / `$BOOT` / `$LOG` |
@@ -64,7 +64,10 @@
 - AP6181 (BCM43362) SDIO WiFi：WICED 固件加载、扫描、WPA2 STA 连接
 - 网络：DHCPv4、IPv6 SLAAC、DNS A/AAAA、TCP 客户端（域名/IPv4/IPv6 目标）
 - 桌面端：GPUI-Kit 双通道显示，串口 + TCP `:9000`；连接后立即并每 10s 下发 `$TIME`
-- 配置：`pandora.cfg` 支持 `wifi_ssid` / `wifi_pass` / `server_host` / `server_port` / `dns_server` / `standby_sec` / `tz_offset`
+- 配置：`pandora.cfg` 支持 `wifi_ssid` / `wifi_pass` / `server_host` / `server_port` / `dns_server` / `standby_sec` / `tz_offset` / `hostname` / `ntp_server`
+- DHCPv4 请求携带 Host Name option 12（默认 `pandora`，可在 `pandora.cfg` 配置），并请求 option 42 NTP 服务器
+- 时间同步：支持桌面端 TCP `$TIME` 与 NTP (SNTP) 客户端；NTP 服务器优先取 `ntp_server`，其次 DHCP option 42，未提供时回退 `ntp.aliyun.com`；自动/手动（NET 页 KEY1）对时
+- 6 页界面与 KEY1 上下文动作：IMU(遥测开关)、SYS(KEY1 开关 LED)、NET(KEY1 NTP 对时)、ENV(KEY1 开关 DAC)、IR(KEY1 清空统计)、BUZZ(KEY1 短响)
 - WiFi 镜像：不嵌入 MCU 固件；TF 卡 `wifi_image_1.0.rbl` 自动比较/写入 W25Q128 `0x180000`
 - 掉电/复位诊断：USART1 输出 `$BOOT,flags=...` 复位源标志
 - 构建：根目录 `cargo build` 默认构建桌面端；`cargo fw` / `cargo fw-run` 构建/烧录固件；release 开启 LTO
@@ -110,5 +113,6 @@
   - SDMMC1 + DMA2_CH4：AP6181 SDIO
   - SPI1：TF 卡；SPI3：LCD；QSPI：W25Q128；I2C 为 GPIO 模拟
 - USB 供电：ST-Link 与 USB_OTG 的 VBUS 直接并到同一电源网络，无二极管隔离；测试 OTG 时使用单一 5V 电源，避免双电源同时插入；USB TTL 只接 TX/RX/GND
-- Flash 余量：不要把 WiFi RBL 镜像嵌入固件；继续保持 TF 卡/W25Q128 外部存放
+- Flash/RAM 余量：不要把 WiFi RBL 镜像嵌入固件；继续保持 TF 卡/W25Q128 外部存放；主 SRAM 剩余约 22 KiB（含栈），32 KiB SRAM2 当前未使用，可用于帧影子/大缓冲（需在链接脚本中增加段）
+- LCD 文本缓存：512 项直接映射字符缓存（2 KiB）实现脏字符跳过；`fill_rect` 会自动失效相交字符缓存
 - 构建与烧录命令见根目录 [README.md](README.md)

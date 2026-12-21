@@ -1145,6 +1145,8 @@ struct Mq {
 }
 
 const MAX_MQ: usize = 8;
+// 消息队列池表, 保持每个元素单行便于核对模板参数
+#[rustfmt::skip]
 static MQS: Global<[Mq; MAX_MQ]> = Global(UnsafeCell::new([
     Mq { used: AtomicBool::new(false), buf: ptr::null_mut(), msg_size: 0, max_msgs: 0, head: 0, tail: 0, count: 0 },
     Mq { used: AtomicBool::new(false), buf: ptr::null_mut(), msg_size: 0, max_msgs: 0, head: 0, tail: 0, count: 0 },

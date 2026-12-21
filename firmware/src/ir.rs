@@ -281,6 +281,26 @@ pub fn scan() -> Option<IrEvent> {
     })
 }
 
+/// 清空红外接收状态/统计 (供页面 KEY1 清除)
+pub fn reset_stats() {
+    IR_STATE.lock(|cell| {
+        let mut st = cell.borrow_mut();
+        st.sta = 0;
+        st.rec = 0;
+        st.cnt = 0;
+        st.last_key = 0;
+        st.last_cnt = 0;
+        st.last_cmd = 0;
+        st.last_addr = 0;
+        st.last_repeat = 0;
+        st.last_symbol = "--";
+        st.last_seq = 0;
+        st.frame_seq = 0;
+        st.seen = false;
+        st.total = 0;
+    });
+}
+
 pub struct IrStatus {
     pub seen: bool,
     pub key: u8,
